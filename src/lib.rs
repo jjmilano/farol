@@ -8,6 +8,7 @@ pub mod bt_status;
 pub mod config;
 pub mod ddc;
 pub mod gatt_dump;
+pub mod hfp;
 pub mod monitor;
 pub mod tray;
 pub mod wmib;

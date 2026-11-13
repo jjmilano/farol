@@ -41,37 +41,58 @@ fn read_blocking(mac: &str) -> Option<u8> {
         .ok()?
         .join()
         .ok()?;
-    let service_uuid = GattServiceUuids::Battery().ok()?;
     let services = device
-        .GetGattServicesForUuidAsync(service_uuid)
+        .GetGattServicesWithCacheModeAsync(windows::Devices::Bluetooth::BluetoothCacheMode::Uncached)
         .ok()?
         .join()
         .ok()?;
     if services.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
-    let list = services.Services().ok()?;
-    if list.Size().ok()? == 0 {
+    let all = services.Services().ok()?;
+    let mut service = None;
+    let battery_uuid = GattServiceUuids::Battery().ok()?;
+    for index in 0..all.Size().unwrap_or(0) {
+        if let Ok(candidate) = all.GetAt(index) {
+            if candidate.Uuid().ok() == Some(battery_uuid) {
+                service = Some(candidate);
+                break;
+            }
+        }
+    }
+    let service = service?;
+    if services.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
-    let service = list.GetAt(0).ok()?;
 
     let characteristic_uuid = GattCharacteristicUuids::BatteryLevel().ok()?;
     let chars = service
-        .GetCharacteristicsForUuidAsync(characteristic_uuid)
+        .GetCharacteristicsWithCacheModeAsync(
+            windows::Devices::Bluetooth::BluetoothCacheMode::Uncached,
+        )
         .ok()?
         .join()
         .ok()?;
     if chars.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }
-    let chars = chars.Characteristics().ok()?;
-    if chars.Size().ok()? == 0 {
-        return None;
+    let list = chars.Characteristics().ok()?;
+    let mut characteristic = None;
+    for index in 0..list.Size().unwrap_or(0) {
+        if let Ok(candidate) = list.GetAt(index) {
+            if candidate.Uuid().ok() == Some(characteristic_uuid) {
+                characteristic = Some(candidate);
+                break;
+            }
+        }
     }
-    let characteristic = chars.GetAt(0).ok()?;
+    let characteristic = characteristic?;
 
-    let result = characteristic.ReadValueAsync().ok()?.join().ok()?;
+    let result = characteristic
+        .ReadValueWithCacheModeAsync(windows::Devices::Bluetooth::BluetoothCacheMode::Uncached)
+        .ok()?
+        .join()
+        .ok()?;
     if result.Status().ok()? != GattCommunicationStatus::Success {
         return None;
     }

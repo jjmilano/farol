@@ -9,24 +9,29 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+    NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_NULL, WM_RBUTTONUP, WNDCLASSW, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadImageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
+const TIMER_HOVER: usize = 7;
 const ID_SHOW: u16 = 1;
 const ID_PANEL: u16 = 2;
 const ID_PRESET_BASE: u16 = 100;
@@ -52,6 +57,102 @@ pub enum TrayEvent {
 }
 
 static SENDER: OnceLock<Sender<TrayEvent>> = OnceLock::new();
+/// ¿El cursor estaba sobre el icono en el último chequeo?
+static HOVERING: AtomicBool = AtomicBool::new(false);
+/// La UI avisa acá si el panel rápido está a la vista.
+pub static PANEL_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// ¿El cursor está sobre el icono? La UI lo usa para no cerrar el panel.
+pub fn hovering() -> bool {
+    HOVERING.load(Ordering::Relaxed)
+}
+
+/// Reloj monotónico del proceso, para cooldowns.
+fn start_of_process() -> std::time::Instant {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+static TRAY_HWND: OnceLock<isize> = OnceLock::new();
+/// Mensaje que Windows broadcast cuando reinicia el shell: hay que re-agregar
+/// el icono o queda invisible hasta el próximo arranque.
+static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+static ICON_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Agrega (o re-agrega) el icono al área de notificación.
+unsafe fn add_icon(hwnd: HWND) -> bool {
+    let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uCallbackMessage = WM_TRAY;
+    let tip = wide("Farol · pantallas y Bluetooth");
+    for (i, unit) in tip.iter().enumerate().take(127) {
+        data.szTip[i] = *unit;
+    }
+    let icon = ICON_PATH
+        .get()
+        .and_then(|path| path.as_ref())
+        .map(|path| {
+            let path_w = wide(&path.to_string_lossy());
+            LoadImageW(
+                std::ptr::null_mut(),
+                path_w.as_ptr(),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE,
+            )
+        })
+        .filter(|handle| !handle.is_null());
+    match icon {
+        Some(handle) => data.hIcon = handle as *mut c_void,
+        None => {
+            data.uFlags &= !NIF_ICON;
+        }
+    }
+    if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+        trace(&format!(
+            "NIM_ADD falló: {}",
+            windows_sys::Win32::Foundation::GetLastError()
+        ));
+        return false;
+    }
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &data);
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+    trace(&format!("icono agregado, hwnd={hwnd:?}"));
+    HOVERING.store(false, Ordering::Relaxed);
+    true
+}
+
+/// Muestra u oculta la ventana principal a nivel Win32.
+///
+/// egui/winit no siempre trae al frente una ventana que estuvo oculta en la
+/// bandeja, así que el panel rápido quedaba invisible aunque el código creyera
+/// que estaba mostrado. `SW_SHOWNOACTIVATE` lo muestra sin robar el foco.
+pub fn show_main(visible: bool) {
+    unsafe {
+        let title = wide("Farol");
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        ShowWindow(hwnd, cmd);
+        if visible {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 
 /// Log de eventos de bandeja cuando `FAROL_DEBUG` está definido.
 fn trace(line: &str) {
@@ -84,6 +185,13 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(created) = TASKBAR_CREATED.get() {
+        if msg == *created {
+            trace("TaskbarCreated: re-agregando icono");
+            add_icon(hwnd);
+            return 0;
+        }
+    }
     match msg {
         WM_TRAY => {
             // Versión 4: LOWORD(lParam) = evento; wParam trae las coordenadas.
@@ -94,7 +202,9 @@ unsafe extern "system" fn wnd_proc(
             match event {
                 NIN_SELECT => {
                     if let Some(tx) = SENDER.get() {
-                        let _ = tx.send(TrayEvent::Show);
+                        let mut point = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        let _ = tx.send(TrayEvent::PopupOpen(point.x, point.y));
                     }
                 }
                 NIN_POPUPOPEN => {
@@ -109,7 +219,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 0x0202 /* WM_LBUTTONUP */ => {
                     if let Some(tx) = SENDER.get() {
-                        let _ = tx.send(TrayEvent::Show);
+                        let mut point = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        let _ = tx.send(TrayEvent::PopupOpen(point.x, point.y));
                     }
                 }
                 0x0205 /* WM_RBUTTONUP */ => show_menu(hwnd),
@@ -142,7 +254,72 @@ unsafe extern "system" fn wnd_proc(
             PostQuitMessage(0);
             0
         }
+        WM_TIMER => {
+            check_hover();
+            0
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn check_hover() {
+    let hwnd = match TRAY_HWND.get() {
+        Some(hwnd) => *hwnd as HWND,
+        None => return,
+    };
+    let identifier = NOTIFYICONIDENTIFIER {
+        cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        guidItem: windows_sys::core::GUID::from_u128(0),
+    };
+    let mut rect: RECT = std::mem::zeroed();
+    // Si el icono está en el desplegable de ocultos, GetRect falla: no hay hover.
+    if Shell_NotifyIconGetRect(&identifier, &mut rect) < 0 {
+        if HOVERING.swap(false, Ordering::Relaxed) {
+            if let Some(tx) = SENDER.get() {
+                let _ = tx.send(TrayEvent::PopupClose);
+            }
+        }
+        return;
+    }
+    let mut point = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut point) == 0 {
+        return;
+    }
+    // Margen generoso: en Windows 11 el icono se agranda y desplaza a los
+    // vecinos apenas el cursor se le acerca, así que el rect de hace 120 ms
+    // queda corto. Sin esto, el hover entra y sale en el mismo segundo.
+    let margin = 44;
+    let inside = point.x >= rect.left - margin
+        && point.x < rect.right + margin
+        && point.y >= rect.top - margin
+        && point.y < rect.bottom + margin;
+    static LAST_RECT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    let signature = (rect.left as isize) << 40 | (rect.top as isize) << 20 | rect.right as isize;
+    if LAST_RECT.swap(signature, Ordering::Relaxed) != signature {
+        trace(&format!(
+            "rect icono: {},{}-{},{} cursor {},{}",
+            rect.left, rect.top, rect.right, rect.bottom, point.x, point.y
+        ));
+    }
+    HOVERING.store(inside, Ordering::Relaxed);
+    if inside {
+        // Abrir cada vez que el cursor está sobre el icono y el panel no está
+        // visible: si se cerró por tiempo y el cursor sigue ahí, vuelve.
+        // Cooldown para no martillar el canal si el panel tarda en aparecer.
+        static LAST_OPEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now = start_of_process().elapsed().as_millis() as u64;
+        let previous = LAST_OPEN.load(Ordering::Relaxed);
+        let panel_visible = PANEL_VISIBLE.load(Ordering::Relaxed);
+        if !panel_visible && now.saturating_sub(previous) > 900 {
+            LAST_OPEN.store(now, Ordering::Relaxed);
+            trace("hover: pedir panel");
+            if let Some(tx) = SENDER.get() {
+                let _ = tx.send(TrayEvent::PopupOpen(rect.right, rect.top));
+            }
+        }
     }
 }
 
@@ -207,6 +384,10 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
             wc.hInstance = instance;
             wc.lpszClassName = class_name.as_ptr();
             if RegisterClassW(&wc) == 0 {
+                trace(&format!(
+                    "RegisterClassW falló: {}",
+                    windows_sys::Win32::Foundation::GetLastError()
+                ));
                 return;
             }
             let title = wide("Farol");
@@ -225,52 +406,31 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
                 std::ptr::null_mut(),
             );
             if hwnd.is_null() {
+                trace("CreateWindowExW falló");
                 return;
             }
-            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
-            data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            data.hWnd = hwnd;
-            data.uID = 1;
-            data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            data.uCallbackMessage = WM_TRAY;
-            let tip = wide("Farol · pantallas y Bluetooth");
-            for (i, unit) in tip.iter().enumerate().take(127) {
-                data.szTip[i] = *unit;
+            let _ = ICON_PATH.set(icon_path.clone());
+            let created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            if created != 0 {
+                let _ = TASKBAR_CREATED.set(created);
             }
-            let icon = icon_path
-                .as_ref()
-                .map(|path| {
-                    let path_w = wide(&path.to_string_lossy());
-                    LoadImageW(
-                        std::ptr::null_mut(),
-                        path_w.as_ptr(),
-                        IMAGE_ICON,
-                        0,
-                        0,
-                        LR_LOADFROMFILE,
-                    )
-                })
-                .filter(|handle| !handle.is_null());
-            match icon {
-                Some(handle) => data.hIcon = handle as *mut c_void,
-                None => {
-                    data.uFlags &= !NIF_ICON;
-                }
-            }
-            if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+            if !add_icon(hwnd) {
                 DestroyWindow(hwnd);
                 return;
             }
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &data);
-            Shell_NotifyIconW(NIM_MODIFY, &data);
+            let _ = TRAY_HWND.set(hwnd as isize);
+            SetTimer(hwnd, TIMER_HOVER, 120, None);
 
             let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            Shell_NotifyIconW(NIM_DELETE, &data);
+            let mut bye: NOTIFYICONDATAW = std::mem::zeroed();
+            bye.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            bye.hWnd = hwnd;
+            bye.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &bye);
             DestroyWindow(hwnd);
         })
         .ok()?;

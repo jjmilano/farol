@@ -180,9 +180,32 @@ fn main() {
                 eprintln!("faltó la MAC: farol gatt 24b231f3f8be");
             }
         }
+        "hfp" => {
+            if let Some(mac) = rest.first() {
+                let started = std::time::Instant::now();
+                match farol::hfp::probe(mac, std::time::Duration::from_millis(6000)) {
+                    Some((level, raw)) => {
+                        println!("{mac} → {level}% ({:.1}s)", started.elapsed().as_secs_f32());
+                        println!("respuesta:\n{raw}");
+                    }
+                    None => println!(
+                        "{mac} → sin respuesta HFP ({:.1}s)",
+                        started.elapsed().as_secs_f32()
+                    ),
+                }
+            } else {
+                eprintln!("faltó la MAC: farol hfp 24b231f3f8be");
+            }
+        }
         "diag" => match rest.first().copied() {
             Some("bt") | None => println!("{}", farol::bt_diag::diagnose()),
-            Some(other) => eprintln!("diag desconocido: {other} (usá: farol diag bt)"),
+            Some("aep") => {
+                let filter = rest.get(1).copied().unwrap_or("");
+                for line in farol::bt_diag::aep_props(filter) {
+                    println!("{line}");
+                }
+            }
+            Some(other) => eprintln!("diag desconocido: {other} (usá: farol diag bt | farol diag aep [nombre])"),
         },
         "status" => {
             if rest.contains(&"--json") {

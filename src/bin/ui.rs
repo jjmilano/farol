@@ -7,7 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -22,9 +22,6 @@ const OK: egui::Color32 = egui::Color32::from_rgb(104, 190, 120);
 const WARN: egui::Color32 = egui::Color32::from_rgb(226, 168, 70);
 const BAD: egui::Color32 = egui::Color32::from_rgb(214, 92, 84);
 
-/// El popup de bandeja avisa acá si el puntero está adentro, para no cerrarlo
-/// mientras el usuario mueve un control.
-static POPUP_HOVER: AtomicBool = AtomicBool::new(false);
 const POPUP_WIDTH: f32 = 330.0;
 const POPUP_HEIGHT: f32 = 420.0;
 
@@ -180,6 +177,13 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
     }
 }
 
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    #[default]
+    Main,
+    Popup,
+}
+
 #[derive(Default)]
 struct App {
     engine: Option<Engine>,
@@ -194,6 +198,7 @@ struct App {
     popup_pos: Option<[f32; 2]>,
     popup_size: [f32; 2],
     popup_close_at: Option<Instant>,
+    mode: Mode,
 }
 
 #[derive(PartialEq, Eq, Default)]
@@ -211,7 +216,12 @@ impl App {
             _ => Tab::Displays,
         };
         // Atajo de diagnóstico para revisar el panel de bandeja sin hover real.
-        let popup_pos = std::env::var_os("FAROL_POPUP").map(|_| [900.0, 260.0]);
+        let popup_pos = std::env::var_os("FAROL_POPUP").map(|_| [700.0, 300.0]);
+        let mode = if popup_pos.is_some() {
+            Mode::Popup
+        } else {
+            Mode::Main
+        };
         App {
             engine: Some(Engine::start(config)),
             tab,
@@ -221,8 +231,46 @@ impl App {
             latest_cache: read_cache(),
             popup_pos,
             popup_size: [POPUP_WIDTH, POPUP_HEIGHT],
+            mode,
             ..Default::default()
         }
+    }
+
+    fn enter_popup(&mut self, ctx: &egui::Context) {
+        self.mode = Mode::Popup;
+        self.hidden = false;
+        self.popup_close_at = Some(Instant::now() + Duration::from_millis(2500));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        farol::tray::PANEL_VISIBLE.store(true, Ordering::Relaxed);
+        // Win32 directo: mostrar sin activar. Sin esto la ventana que estuvo
+        // oculta en la bandeja no aparece hasta el próximo click.
+        farol::tray::show_main(true);
+        ctx.request_repaint();
+    }
+
+    /// Deja la ventana fuera de pantalla en vez de ocultarla.
+    ///
+    /// eframe/winit no genera frames cuando la ventana está oculta, y sin
+    /// frames la UI nunca procesa los eventos de la bandeja: el hover llegaba
+    /// al hilo de la bandeja y moría ahí. Fuera de pantalla sigue viva y barata.
+    fn leave_popup(&mut self, ctx: &egui::Context) {
+        self.mode = Mode::Popup;
+        self.popup_pos = None;
+        self.popup_close_at = None;
+        self.hidden = true;
+        farol::tray::PANEL_VISIBLE.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize([240.0, 140.0].into()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition([-32000.0, -32000.0].into()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     fn switch_tab(&mut self, tab: Tab) {
@@ -508,9 +556,24 @@ fn read_cache() -> Option<(Vec<Display>, Vec<BtDevice>)> {
     Some((displays, devices))
 }
 
+/// Acción pedida desde el panel rápido.
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum PopupAction {
+    #[default]
+    None,
+    OpenMain,
+    Close,
+}
+
 /// Contenido del panel rápido de la bandeja: dispositivos conectados con
 /// batería y brillo por pantalla con botones − / +.
-fn popup_ui(ui: &mut egui::Ui, displays: &[Display], devices: &[BtDevice], tx: &Sender<Cmd>) {
+fn popup_ui(
+    ui: &mut egui::Ui,
+    displays: &[Display],
+    devices: &[BtDevice],
+    tx: &Sender<Cmd>,
+) -> PopupAction {
+    let mut action = PopupAction::None;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Farol").color(ACCENT).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -589,14 +652,34 @@ fn popup_ui(ui: &mut egui::Ui, displays: &[Display], devices: &[BtDevice], tx: &
     ui.separator();
     ui.horizontal(|ui| {
         if ui.button("Abrir Farol").clicked() {
-            ui.ctx().send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::Visible(true),
-            );
-            ui.ctx()
-                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            action = PopupAction::OpenMain;
         }
+        if ui
+            .button("Bluetooth de Windows")
+            .on_hover_text(
+                "La batería de auriculares clásicos (HFP) no tiene API pública: solo Windows la muestra ahí.",
+            )
+            .clicked()
+        {
+            open_bluetooth_settings();
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("✕").on_hover_text("Cerrar").clicked() {
+                action = PopupAction::Close;
+            }
+        });
     });
+    action
+}
+
+/// Abre la página de Bluetooth de Configuración (para la batería que Windows no
+/// expone por API, como la de auriculares clásicos).
+fn open_bluetooth_settings() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", "ms-settings:bluetooth"])
+        .creation_flags(0x0800_0000)
+        .spawn();
 }
 
 fn human_age(seconds: u64) -> String {
@@ -689,6 +772,15 @@ impl eframe::App for App {
             match event {
                 farol::tray::TrayEvent::Show => {
                     self.hidden = false;
+                    self.mode = Mode::Main;
+                    self.popup_pos = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                        egui::WindowLevel::Normal,
+                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                        [780.0, 640.0].into(),
+                    ));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -699,8 +791,11 @@ impl eframe::App for App {
                 }
                 farol::tray::TrayEvent::Restore => self.engine().send(Cmd::Restore),
                 farol::tray::TrayEvent::PopupOpen(x, y) => {
-                    self.popup_close_at =
-                        Some(Instant::now() + Duration::from_millis(1500));
+                    // Con la ventana grande a la vista el hover no debe encogerla.
+                    if !self.hidden && self.mode == Mode::Main {
+                        continue;
+                    }
+                    self.popup_close_at = Some(Instant::now() + Duration::from_millis(2500));
                     let items = self.engine().latest.displays.len()
                         + self
                             .engine()
@@ -709,15 +804,22 @@ impl eframe::App for App {
                             .iter()
                             .filter(|d| d.connected)
                             .count();
-                    let height = (110.0 + 26.0 * items as f32).clamp(190.0, 520.0);
+                    let height = (120.0 + 26.0 * items as f32).clamp(190.0, 520.0);
+                    // Las coordenadas de Win32 vienen en píxeles físicos; egui
+                    // trabaja en puntos lógicos. Sin esta división el panel
+                    // aparece corrido (o fuera de pantalla) con DPI > 100%.
+                    let scale = ctx.pixels_per_point().max(0.5);
+                    let x = x as f32 / scale;
+                    let y = y as f32 / scale;
                     self.popup_size = [POPUP_WIDTH, height];
                     self.popup_pos = Some([
-                        (x as f32 - POPUP_WIDTH + 24.0).max(8.0),
-                        (y as f32 - height - 12.0).max(8.0),
+                        (x - POPUP_WIDTH + 24.0).max(8.0),
+                        (y - height - 12.0).max(8.0),
                     ]);
+                    self.enter_popup(ctx);
                 }
                 farol::tray::TrayEvent::PopupClose => {
-                    self.popup_close_at = Some(Instant::now() + Duration::from_millis(500));
+                    self.popup_close_at = Some(Instant::now() + Duration::from_millis(1500));
                 }
                 farol::tray::TrayEvent::Quit => {
                     self.quitting = true;
@@ -725,52 +827,77 @@ impl eframe::App for App {
                 }
             }
         }
-        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
-            // Cerrar la ventana la manda a la bandeja; "Salir" del menú cierra de verdad.
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.hidden = true;
+            if self.mode == Mode::Popup {
+                self.leave_popup(ctx);
+            } else if self.tray.is_some() {
+                // Cerrar la ventana la manda a la bandeja; "Salir" cierra de verdad.
+                self.leave_popup(ctx);
+            }
         }
 
-        // Panel rápido de la bandeja.
-        if self.popup_pos.is_some() {
+        // Panel rápido: es la MISMA ventana achicada y sin bordes. Un viewport
+        // hijo de egui no repinta cuando la ventana principal está oculta en la
+        // bandeja, así que el panel nunca aparecía.
+        if self.mode == Mode::Popup {
+            if let Some(pos) = self.popup_pos {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(self.popup_size.into()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.into()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
             let displays = self.engine().latest.displays.clone();
             let devices = self.engine().latest.devices.clone();
             let tx = self.engine().tx.clone();
-            let pos = self.popup_pos.unwrap();
-            ctx.show_viewport_deferred(
-                egui::ViewportId::from_hash_of("farol-popup"),
-                egui::ViewportBuilder::default()
-                    .with_title("Farol")
-                    .with_decorations(false)
-                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
-                    .with_resizable(false)
-                    .with_inner_size(self.popup_size)
-                    .with_position(pos),
-                move |ctx, _class| {
-                    POPUP_HOVER.store(ctx.input(|i| i.pointer.has_pointer()), Ordering::Relaxed);
-                    egui::CentralPanel::default()
-                        .frame(
-                            egui::Frame::new()
-                                .fill(egui::Color32::from_rgb(24, 24, 28))
-                                .stroke(egui::Stroke::new(
-                                    1.0_f32,
-                                    egui::Color32::from_rgb(58, 54, 48),
-                                ))
-                                .inner_margin(egui::Margin::symmetric(12, 10)),
-                        )
-                        .show(ctx, |ui| {
-                            popup_ui(ui, &displays, &devices, &tx);
-                        });
-                    ctx.request_repaint_after(Duration::from_millis(200));
-                },
-            );
-            if let Some(deadline) = self.popup_close_at {
-                if Instant::now() > deadline && !POPUP_HOVER.load(Ordering::Relaxed) {
-                    self.popup_pos = None;
-                    self.popup_close_at = None;
+            let hovered = ctx.input(|i| i.pointer.has_pointer()) || farol::tray::hovering();
+            if hovered {
+                self.popup_close_at = None;
+            }
+            let mut action = PopupAction::None;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(24, 24, 28))
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgb(58, 54, 48),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(12, 10)),
+                )
+                .show(ctx, |ui| {
+                    action = popup_ui(ui, &displays, &devices, &tx);
+                });
+            if action == PopupAction::OpenMain {
+                self.mode = Mode::Main;
+                self.popup_pos = None;
+                self.popup_close_at = None;
+                self.hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    [780.0, 640.0].into(),
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    [420.0, 220.0].into(),
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                farol::tray::show_main(true);
+            } else if action == PopupAction::Close {
+                self.leave_popup(ctx);
+            } else if let Some(deadline) = self.popup_close_at {
+                if Instant::now() > deadline {
+                    self.leave_popup(ctx);
                 }
             }
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
 

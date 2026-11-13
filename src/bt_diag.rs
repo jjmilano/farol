@@ -170,6 +170,84 @@ pub fn aep_rows() -> Vec<AepRow> {
     rows
 }
 
+/// Volcado completo de las propiedades de un association endpoint: sirve para
+/// encontrar la clave exacta con la que Windows publica la batería.
+pub fn aep_props(name_filter: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+    let selector = match BluetoothDevice::GetDeviceSelector() {
+        Ok(selector) => selector,
+        Err(_) => return out,
+    };
+    let collection = match DeviceInformation::FindAllAsyncAqsFilter(&selector)
+        .ok()
+        .and_then(|op| op.join().ok())
+    {
+        Some(collection) => collection,
+        None => return out,
+    };
+    for index in 0..collection.Size().unwrap_or(0) {
+        let info = match collection.GetAt(index) {
+            Ok(info) => info,
+            Err(_) => continue,
+        };
+        let name = info.Name().map(|n| n.to_string()).unwrap_or_default();
+        if !name_filter.is_empty() && !name.eq_ignore_ascii_case(name_filter) {
+            continue;
+        }
+        out.push(format!("== {name} =="));
+        let props = match info.Properties() {
+            Ok(props) => props,
+            Err(_) => continue,
+        };
+        let iter = match props.First() {
+            Ok(iter) => iter,
+            Err(_) => continue,
+        };
+        while iter.HasCurrent().unwrap_or(false) {
+            let entry = match iter.Current() {
+                Ok(entry) => entry,
+                Err(_) => break,
+            };
+            let key = match entry.Key() {
+                Ok(key) => key.to_string(),
+                Err(_) => break,
+            };
+            if let Ok(value) = entry.Value() {
+                let class = value
+                    .GetRuntimeClassName()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default();
+                let as_u32 = value
+                    .cast::<IReference<u32>>()
+                    .ok()
+                    .and_then(|r| r.Value().ok());
+                let as_bool = value
+                    .cast::<IReference<bool>>()
+                    .ok()
+                    .and_then(|r| r.Value().ok());
+                let rendered = match (as_u32, as_bool) {
+                    (Some(number), _) => format!("{number}"),
+                    (_, Some(flag)) => format!("{flag}"),
+                    _ => String::new(),
+                };
+                out.push(format!("  {key} [{class}] {rendered}"));
+            } else {
+                out.push(format!("  {key} [sin valor]"));
+            }
+            if iter.MoveNext().is_err() {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Volcado combinado para `farol diag bt`.
 pub fn diagnose() -> String {
     let mut out = String::new();
