@@ -23,6 +23,7 @@ Brillo y contraste de tus pantallas + estado de tus dispositivos Bluetooth, en u
 ### Bluetooth
 
 - Lista de dispositivos **emparejados** (conectados y desconectados) leyendo el árbol PnP, agrupados por *container*: un auricular con cinco nodos aparece una sola vez.
+- **Estado de conexión real** por `BluetoothDevice`/`BluetoothLEDevice.ConnectionStatus`, no por "el nodo PnP está presente": Windows deja nodos viejos de aparatos apagados y con eso todo parecía conectado. Ahora la lista muestra sólo lo que está conectado ahora, y los emparejados apagados quedan detrás de "Mostrar desconectados".
 - **Batería por cuatro fuentes**, en orden de confianza: propiedad del driver del aparato → caché de Windows (association endpoint) → **GATT** en paralelo (`0x180F` / `0x2A19`, 1,2 s de deadline) → último valor conocido guardado en `config.json` (con la antigüedad a la vista).
 - La UI dice de dónde salió cada dato: *leído ahora por GATT*, *según Windows*, *último dato hace 2 h*.
 - Cuando un dispositivo no publica batería por ninguna vía, dice **"sin dato"**. No inventa porcentajes.
@@ -30,9 +31,11 @@ Brillo y contraste de tus pantallas + estado de tus dispositivos Bluetooth, en u
 
 ### Bandeja
 
-- Icono en la bandeja: click izquierdo muestra/oculta la ventana.
-- Click derecho: presets de brillo para todas las pantallas, restaurar perfil, salir.
+- Icono en la bandeja: **hover** abre un **panel rápido** con los equipos Bluetooth conectados y su batería, más una fila por pantalla con botones − / + para subir o bajar el brillo.
+- Click izquierdo abre (o trae al frente) la ventana principal.
+- Click derecho: panel rápido, presets de brillo para todas las pantallas, restaurar perfil, salir.
 - Cerrar la ventana la manda a la bandeja (salir de verdad se hace desde el menú).
+- El panel está también en el menú contextual, porque el hover depende de que el icono esté visible en la barra y no dentro del desplegable de iconos ocultos.
 
 ## Instalación
 
@@ -83,8 +86,7 @@ farol gatt <mac>                servicios y características GATT de un aparato
 
 - Detección automática de cambios de pantalla (hot-plug) en vez de "Actualizar".
 - Atajos globales para subir/bajar brillo.
-- Instalador Inno Setup compilado y firmado (`installer/farol.iss` está listo para compilar).
-- **Batería de auriculares Bluetooth clásicos:** Windows la muestra en Configuración, pero la obtiene del canal HFP (manos libres) del stack de audio, que no tiene API pública. En esos aparatos Farol muestra el último dato leído o "sin dato". Los BLE (mouse, teclados, controles) sí se leen en vivo por GATT.
+- Instalador Inno Setup compilado y firmado (`installer/farol.iss` está listo para compilar).- **Batería de auriculares Bluetooth clásicos:** Windows la muestra en Configuración, pero la obtiene del canal HFP (manos libres) del stack de audio, que no tiene API pública. En esos aparatos Farol muestra el último dato leído o "sin dato". Los BLE (mouse, teclados, controles) sí se leen en vivo por GATT.
 - Icono animado en la bandeja y notificación de batería baja (el umbral ya está en la config).
 
 ## Licencia

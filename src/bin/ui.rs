@@ -7,6 +7,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,12 @@ const ACCENT: egui::Color32 = egui::Color32::from_rgb(224, 168, 74);
 const OK: egui::Color32 = egui::Color32::from_rgb(104, 190, 120);
 const WARN: egui::Color32 = egui::Color32::from_rgb(226, 168, 70);
 const BAD: egui::Color32 = egui::Color32::from_rgb(214, 92, 84);
+
+/// El popup de bandeja avisa acá si el puntero está adentro, para no cerrarlo
+/// mientras el usuario mueve un control.
+static POPUP_HOVER: AtomicBool = AtomicBool::new(false);
+const POPUP_WIDTH: f32 = 330.0;
+const POPUP_HEIGHT: f32 = 420.0;
 
 enum Cmd {
     Brightness(usize, u8),
@@ -184,6 +191,9 @@ struct App {
     hidden: bool,
     quitting: bool,
     latest_cache: Option<(Vec<Display>, Vec<BtDevice>)>,
+    popup_pos: Option<[f32; 2]>,
+    popup_size: [f32; 2],
+    popup_close_at: Option<Instant>,
 }
 
 #[derive(PartialEq, Eq, Default)]
@@ -200,6 +210,8 @@ impl App {
             Some("devices") => Tab::Devices,
             _ => Tab::Displays,
         };
+        // Atajo de diagnóstico para revisar el panel de bandeja sin hover real.
+        let popup_pos = std::env::var_os("FAROL_POPUP").map(|_| [900.0, 260.0]);
         App {
             engine: Some(Engine::start(config)),
             tab,
@@ -207,6 +219,8 @@ impl App {
             hidden: false,
             quitting: false,
             latest_cache: read_cache(),
+            popup_pos,
+            popup_size: [POPUP_WIDTH, POPUP_HEIGHT],
             ..Default::default()
         }
     }
@@ -494,6 +508,97 @@ fn read_cache() -> Option<(Vec<Display>, Vec<BtDevice>)> {
     Some((displays, devices))
 }
 
+/// Contenido del panel rápido de la bandeja: dispositivos conectados con
+/// batería y brillo por pantalla con botones − / +.
+fn popup_ui(ui: &mut egui::Ui, displays: &[Display], devices: &[BtDevice], tx: &Sender<Cmd>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Farol").color(ACCENT).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let connected = devices.iter().filter(|d| d.connected).count();
+            ui.label(
+                egui::RichText::new(format!("{connected} conectados"))
+                    .small()
+                    .weak(),
+            );
+        });
+    });
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new("BLUETOOTH").small().weak());
+    let mut any = false;
+    for device in devices.iter().filter(|d| d.connected) {
+        any = true;
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&device.name).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match device.battery {
+                Some(level) => {
+                    let color = battery_color(level);
+                    ui.label(egui::RichText::new(format!("{level}%")).color(color).monospace());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(70.0, 10.0), egui::Sense::hover());
+                    battery_bar(ui, rect, level, color);
+                }
+                None => {
+                    ui.label(egui::RichText::new("sin dato").small().weak());
+                }
+            });
+        });
+    }
+    if !any {
+        ui.label(egui::RichText::new("ninguno conectado").small().weak());
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.label(egui::RichText::new("BRILLO").small().weak());
+    for (index, display) in displays.iter().enumerate() {
+        let pct = display.brightness.map(|range| range.percent());
+        ui.horizontal(|ui| {
+            let width = 150.0;
+            let name = if display.name.chars().count() > 22 {
+                format!("{}…", display.name.chars().take(21).collect::<String>())
+            } else {
+                display.name.clone()
+            };
+            ui.add_sized([width, 18.0], egui::Label::new(egui::RichText::new(name).small()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match pct {
+                    Some(current) => {
+                        let up = current.saturating_add(5).min(100);
+                        let down = current.saturating_sub(5);
+                        if ui.small_button("+").clicked() {
+                            let _ = tx.send(Cmd::Brightness(index, up));
+                        }
+                        ui.label(
+                            egui::RichText::new(format!("{current:>3}%"))
+                                .monospace()
+                                .small(),
+                        );
+                        if ui.small_button("−").clicked() {
+                            let _ = tx.send(Cmd::Brightness(index, down));
+                        }
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("—").small().weak());
+                    }
+                }
+            });
+        });
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("Abrir Farol").clicked() {
+            ui.ctx().send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Visible(true),
+            );
+            ui.ctx()
+                .send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    });
+}
+
 fn human_age(seconds: u64) -> String {
     if seconds < 90 {
         format!("{seconds} s")
@@ -593,6 +698,27 @@ impl eframe::App for App {
                     }
                 }
                 farol::tray::TrayEvent::Restore => self.engine().send(Cmd::Restore),
+                farol::tray::TrayEvent::PopupOpen(x, y) => {
+                    self.popup_close_at =
+                        Some(Instant::now() + Duration::from_millis(1500));
+                    let items = self.engine().latest.displays.len()
+                        + self
+                            .engine()
+                            .latest
+                            .devices
+                            .iter()
+                            .filter(|d| d.connected)
+                            .count();
+                    let height = (110.0 + 26.0 * items as f32).clamp(190.0, 520.0);
+                    self.popup_size = [POPUP_WIDTH, height];
+                    self.popup_pos = Some([
+                        (x as f32 - POPUP_WIDTH + 24.0).max(8.0),
+                        (y as f32 - height - 12.0).max(8.0),
+                    ]);
+                }
+                farol::tray::TrayEvent::PopupClose => {
+                    self.popup_close_at = Some(Instant::now() + Duration::from_millis(500));
+                }
                 farol::tray::TrayEvent::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -604,6 +730,47 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+        }
+
+        // Panel rápido de la bandeja.
+        if self.popup_pos.is_some() {
+            let displays = self.engine().latest.displays.clone();
+            let devices = self.engine().latest.devices.clone();
+            let tx = self.engine().tx.clone();
+            let pos = self.popup_pos.unwrap();
+            ctx.show_viewport_deferred(
+                egui::ViewportId::from_hash_of("farol-popup"),
+                egui::ViewportBuilder::default()
+                    .with_title("Farol")
+                    .with_decorations(false)
+                    .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                    .with_resizable(false)
+                    .with_inner_size(self.popup_size)
+                    .with_position(pos),
+                move |ctx, _class| {
+                    POPUP_HOVER.store(ctx.input(|i| i.pointer.has_pointer()), Ordering::Relaxed);
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(24, 24, 28))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgb(58, 54, 48),
+                                ))
+                                .inner_margin(egui::Margin::symmetric(12, 10)),
+                        )
+                        .show(ctx, |ui| {
+                            popup_ui(ui, &displays, &devices, &tx);
+                        });
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                },
+            );
+            if let Some(deadline) = self.popup_close_at {
+                if Instant::now() > deadline && !POPUP_HOVER.load(Ordering::Relaxed) {
+                    self.popup_pos = None;
+                    self.popup_close_at = None;
+                }
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(250));
 

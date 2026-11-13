@@ -1,7 +1,9 @@
-//! Icono de bandeja de Farol: mostrar la ventana, presets de brillo y salir.
+//! Icono de bandeja de Farol: hover con panel rápido, clic para la ventana y
+//! menú contextual con presets de brillo.
 //!
 //! Corre en su propio hilo con un bucle de mensajes Win32 y avisa a la UI por
-//! un canal: así la ventana de egui no tiene que saber nada de Shell_NotifyIcon.
+//! un canal. Usa la versión 4 de `Shell_NotifyIcon`, que es la única que
+//! notifica el hover (`NIN_POPUPOPEN` / `NIN_POPUPCLOSE`).
 
 #![allow(clippy::upper_case_acronyms)]
 
@@ -14,32 +16,63 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, IMAGE_ICON, LR_LOADFROMFILE,
-    MF_SEPARATOR, MF_STRING,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_SHOW: u16 = 1;
+const ID_PANEL: u16 = 2;
 const ID_PRESET_BASE: u16 = 100;
 const ID_RESTORE: u16 = 10;
 const ID_QUIT: u16 = 11;
 
+// Eventos de la versión 4 de Shell_NotifyIcon.
+const NIN_SELECT: u32 = 0x0400;
+const NIN_POPUPOPEN: u32 = 0x0406;
+const NIN_POPUPCLOSE: u32 = 0x0407;
+
+/// Eventos que el hilo de bandeja manda a la UI.
 #[derive(Clone, Copy, Debug)]
 pub enum TrayEvent {
     Show,
     Preset(u8),
     Restore,
     Quit,
+    /// El puntero entró al icono: abrir el panel rápido en esa posición.
+    PopupOpen(i32, i32),
+    /// El puntero salió del icono.
+    PopupClose,
 }
 
 static SENDER: OnceLock<Sender<TrayEvent>> = OnceLock::new();
+
+/// Log de eventos de bandeja cuando `FAROL_DEBUG` está definido.
+fn trace(line: &str) {
+    if std::env::var_os("FAROL_DEBUG").is_none() {
+        return;
+    }
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+        let path = base.join("Farol").join("tray.log");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -53,13 +86,34 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_TRAY => {
-            let event = lparam as u32;
-            if event == WM_LBUTTONUP {
-                if let Some(tx) = SENDER.get() {
-                    let _ = tx.send(TrayEvent::Show);
+            // Versión 4: LOWORD(lParam) = evento; wParam trae las coordenadas.
+            let event = (lparam & 0xFFFF) as u32;
+            let x = (wparam & 0xFFFF) as u16 as i16 as i32;
+            let y = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            trace(&format!("evento 0x{event:04X} x={x} y={y}"));
+            match event {
+                NIN_SELECT => {
+                    if let Some(tx) = SENDER.get() {
+                        let _ = tx.send(TrayEvent::Show);
+                    }
                 }
-            } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
-                show_menu(hwnd);
+                NIN_POPUPOPEN => {
+                    if let Some(tx) = SENDER.get() {
+                        let _ = tx.send(TrayEvent::PopupOpen(x, y));
+                    }
+                }
+                NIN_POPUPCLOSE => {
+                    if let Some(tx) = SENDER.get() {
+                        let _ = tx.send(TrayEvent::PopupClose);
+                    }
+                }
+                0x0202 /* WM_LBUTTONUP */ => {
+                    if let Some(tx) = SENDER.get() {
+                        let _ = tx.send(TrayEvent::Show);
+                    }
+                }
+                0x0205 /* WM_RBUTTONUP */ => show_menu(hwnd),
+                _ => {}
             }
             0
         }
@@ -68,6 +122,11 @@ unsafe extern "system" fn wnd_proc(
             if let Some(tx) = SENDER.get() {
                 let event = match id {
                     ID_SHOW => Some(TrayEvent::Show),
+                    ID_PANEL => {
+                        let mut point = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        Some(TrayEvent::PopupOpen(point.x, point.y))
+                    }
                     ID_RESTORE => Some(TrayEvent::Restore),
                     ID_QUIT => Some(TrayEvent::Quit),
                     _ if id >= ID_PRESET_BASE => Some(TrayEvent::Preset((id - ID_PRESET_BASE) as u8)),
@@ -92,8 +151,10 @@ unsafe fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let show: Vec<u16> = wide("Mostrar Farol");
+    let show: Vec<u16> = wide("Abrir Farol");
     AppendMenuW(menu, MF_STRING, ID_SHOW as usize, show.as_ptr());
+    let panel: Vec<u16> = wide("Panel rápido");
+    AppendMenuW(menu, MF_STRING, ID_PANEL as usize, panel.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     let header: Vec<u16> = wide("Brillo en todas las pantallas");
     AppendMenuW(menu, MF_STRING | 0x0000_0800 /* MF_GRAYED */, 0, header.as_ptr());
@@ -132,8 +193,7 @@ unsafe fn show_menu(hwnd: HWND) {
     DestroyMenu(menu);
 }
 
-/// Arranca el icono de bandeja. Devuelve el receptor de eventos, o `None` si
-/// Windows no deja registrar el icono (por ejemplo, en una sesión sin shell).
+/// Arranca el icono de bandeja. Devuelve el receptor de eventos.
 pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
     let (tx, rx) = mpsc::channel();
     let _ = SENDER.set(tx);
@@ -185,8 +245,8 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
                         std::ptr::null_mut(),
                         path_w.as_ptr(),
                         IMAGE_ICON,
-                        16,
-                        16,
+                        0,
+                        0,
                         LR_LOADFROMFILE,
                     )
                 })
@@ -201,6 +261,8 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
                 DestroyWindow(hwnd);
                 return;
             }
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
             Shell_NotifyIconW(NIM_MODIFY, &data);
 
             let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
@@ -212,7 +274,6 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
             DestroyWindow(hwnd);
         })
         .ok()?;
-    // Le damos un instante al hilo para registrar el icono.
     std::thread::sleep(std::time::Duration::from_millis(120));
     Some(rx)
 }

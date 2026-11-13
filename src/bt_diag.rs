@@ -170,20 +170,6 @@ pub fn aep_rows() -> Vec<AepRow> {
     rows
 }
 
-/// Batería cacheada por Windows (misma fuente que usa Configuración), indexada
-/// por nombre del aparato en minúsculas.
-pub fn windows_battery_map() -> std::collections::HashMap<String, u8> {
-    let mut map = std::collections::HashMap::new();
-    for row in aep_rows() {
-        if let Some(level) = row.battery {
-            if level <= 100 {
-                map.insert(row.name.to_ascii_lowercase(), level as u8);
-            }
-        }
-    }
-    map
-}
-
 /// Volcado combinado para `farol diag bt`.
 pub fn diagnose() -> String {
     let mut out = String::new();

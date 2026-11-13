@@ -4,6 +4,7 @@
 pub mod bt;
 pub mod bt_diag;
 pub mod bt_gatt;
+pub mod bt_status;
 pub mod config;
 pub mod ddc;
 pub mod gatt_dump;
@@ -32,19 +33,44 @@ pub fn devices_with_battery(
     cfg: &mut config::Config,
     live: bool,
 ) -> Vec<bt::BtDevice> {
+    // 1. Estado real de conexión: BluetoothDevice/LEDevice por dirección. Los
+    //    association endpoints de Windows se consultan además para batería.
+    let aep = bt_diag::aep_rows();
     let mut list = bt::devices();
+    let macs: Vec<String> = list.iter().map(|d| d.mac.clone()).collect();
+    let states = bt_status::connected_map(&macs, std::time::Duration::from_millis(1500));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-
-    // 2. Lo que Windows ya tiene cacheado (misma fuente que Configuración).
-    if list.iter().any(|d| d.battery.is_none()) {
-        let windows = bt_diag::windows_battery_map();
-        for device in list.iter_mut() {
+    for device in list.iter_mut() {
+        if let Some(state) = states.get(&device.mac) {
+            device.connected = *state;
+        }
+    }
+    if std::env::var_os("FAROL_DEBUG").is_some() {
+        eprintln!("[bt] filas AEP: {}", aep.len());
+        for row in &aep {
+            eprintln!(
+                "[bt]   {:?} conectado={:?} batería={:?}",
+                row.name, row.connected, row.battery
+            );
+        }
+        for device in &list {
+            eprintln!("[bt] pnp {:?} conectado={}", device.name, device.connected);
+        }
+    }
+    for device in list.iter_mut() {
+        let row = aep
+            .iter()
+            .find(|row| row.name.eq_ignore_ascii_case(&device.name));
+        if let Some(row) = row {
+            if let Some(connected) = row.connected {
+                device.connected = connected;
+            }
             if device.battery.is_none() {
-                if let Some(level) = windows.get(&device.name.to_ascii_lowercase()) {
-                    device.battery = Some(*level);
+                if let Some(level) = row.battery.filter(|level| *level <= 100) {
+                    device.battery = Some(level as u8);
                     device.source = Some("windows".into());
                 }
             }
