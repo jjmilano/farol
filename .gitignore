@@ -3,3 +3,4 @@
 /dist
 *.pdb
 ui-out.txt
+ui-*.txt
