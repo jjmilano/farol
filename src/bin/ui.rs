@@ -1,0 +1,729 @@
+//! Ventana nativa de Farol (egui/eframe): pantallas y dispositivos Bluetooth.
+//!
+//! El motor corre en un hilo aparte (`Engine`) para que las lecturas DDC/CI y
+//! GATT —que tardan decenas o cientos de milisegundos— no congelen la UI.
+
+// Consola visible en builds de debug (para ver panics); en release, sin ventana.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use farol::bt::BtDevice;
+use farol::bt_gatt::BatteryCache;
+use farol::config::Config;
+use farol::monitor::{Display, Displays};
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(224, 168, 74);
+const OK: egui::Color32 = egui::Color32::from_rgb(104, 190, 120);
+const WARN: egui::Color32 = egui::Color32::from_rgb(226, 168, 70);
+const BAD: egui::Color32 = egui::Color32::from_rgb(214, 92, 84);
+
+enum Cmd {
+    Brightness(usize, u8),
+    Contrast(usize, u8),
+    Input(usize, u32),
+    Refresh,
+    Save,
+    Restore,
+    Tab(String),
+}
+
+#[derive(Default)]
+struct Snapshot {
+    displays: Vec<Display>,
+    devices: Vec<BtDevice>,
+    note: String,
+    at: Option<Instant>,
+}
+
+struct Engine {
+    tx: Sender<Cmd>,
+    rx: Receiver<Snapshot>,
+    latest: Snapshot,
+}
+
+impl Engine {
+    fn start(config: Config) -> Self {
+        let (tx, cmd_rx) = mpsc::channel::<Cmd>();
+        let (snap_tx, snap_rx) = mpsc::channel::<Snapshot>();
+        std::thread::Builder::new()
+            .name("farol-engine".into())
+            .spawn(move || worker(cmd_rx, snap_tx, config))
+            .ok();
+        Engine {
+            tx,
+            rx: snap_rx,
+            latest: Snapshot::default(),
+        }
+    }
+
+    fn pump(&mut self) {
+        while let Ok(snapshot) = self.rx.try_recv() {
+            self.latest = snapshot;
+        }
+    }
+
+    fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
+    }
+}
+
+fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
+    farol::dpi_aware();
+    let mut displays = Displays::scan();
+    let mut cache = BatteryCache::default();
+    let mut note = String::new();
+    let poll = Duration::from_millis(config.poll_ms.max(1500));
+    let mut devices = farol::devices_with_battery(&mut cache, &mut config, true);
+
+    let emit = |displays: &Displays, devices: &[BtDevice], note: &str| Snapshot {
+        displays: displays.items.clone(),
+        devices: devices.to_vec(),
+        note: note.to_string(),
+        at: Some(Instant::now()),
+    };
+    let _ = write_cache(&displays.items, &devices);
+    if std::env::var_os("FAROL_DEBUG").is_some() {
+        for d in &displays.items {
+            eprintln!(
+                "[engine] {} · {:?} · brillo {:?} · contraste {:?}",
+                d.name,
+                d.backend,
+                d.brightness,
+                d.contrast
+            );
+        }
+    }
+    let _ = tx.send(emit(&displays, &devices, &note));
+
+    loop {
+        match rx.recv_timeout(poll) {
+            Ok(Cmd::Refresh) => {
+                displays = Displays::scan();
+                devices = farol::devices_with_battery(&mut cache, &mut config, true);
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
+            Ok(Cmd::Save) => {
+                for d in &displays.items {
+                    let mut prefs = config.prefs(&d.id);
+                    prefs.brightness = d.brightness.map(|r| r.percent());
+                    prefs.contrast = d.contrast.map(|r| r.percent());
+                    prefs.input = d.current_input;
+                    config.set_prefs(&d.id, prefs);
+                }
+                note = match config.save() {
+                    Ok(()) => "perfil guardado".to_string(),
+                    Err(e) => format!("no pude guardar: {e}"),
+                };
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
+            Ok(Cmd::Restore) => {
+                let lines = displays.restore_saved(&config);
+                note = if lines.is_empty() {
+                    "no había perfil guardado".to_string()
+                } else {
+                    format!("restaurado: {}", lines.join(" · "))
+                };
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
+            Ok(cmd) => {
+                match cmd {
+                    Cmd::Brightness(index, pct) => {
+                        note = match displays.set_brightness(index, pct) {
+                            Ok(()) => String::new(),
+                            Err(e) => format!("{}: {e}", displays.items[index].name),
+                        };
+                        if let Some(d) = displays.items.get(index) {
+                            let mut prefs = config.prefs(&d.id);
+                            prefs.brightness = Some(pct);
+                            config.set_prefs(&d.id, prefs);
+                            let _ = config.save();
+                        }
+                    }
+                    Cmd::Contrast(index, pct) => {
+                        note = match displays.set_contrast(index, pct) {
+                            Ok(()) => String::new(),
+                            Err(e) => format!("{}: {e}", displays.items[index].name),
+                        };
+                    }
+                    Cmd::Input(index, code) => {
+                        note = match displays.set_input(index, code) {
+                            Ok(()) => String::new(),
+                            Err(e) => format!("{}: {e}", displays.items[index].name),
+                        };
+                    }
+                    Cmd::Refresh | Cmd::Save | Cmd::Restore => {}
+                    Cmd::Tab(name) => {
+                        config.last_tab = Some(name);
+                        let _ = config.save();
+                    }
+                }
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                displays.refresh();
+                devices = farol::devices_with_battery(&mut cache, &mut config, true);
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+#[derive(Default)]
+struct App {
+    engine: Option<Engine>,
+    tab: Tab,
+    pending: HashMap<String, (u8, Instant)>,
+    last_send: HashMap<String, Instant>,
+    show_offline: bool,
+    tray: Option<Receiver<farol::tray::TrayEvent>>,
+    hidden: bool,
+    quitting: bool,
+    latest_cache: Option<(Vec<Display>, Vec<BtDevice>)>,
+}
+
+#[derive(PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Displays,
+    Devices,
+}
+
+impl App {
+    fn new() -> Self {
+        let config = Config::load();
+        let tab = match config.last_tab.as_deref() {
+            Some("devices") => Tab::Devices,
+            _ => Tab::Displays,
+        };
+        App {
+            engine: Some(Engine::start(config)),
+            tab,
+            tray: farol::tray::start(icon_path()),
+            hidden: false,
+            quitting: false,
+            latest_cache: read_cache(),
+            ..Default::default()
+        }
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        let name = match tab {
+            Tab::Displays => "displays",
+            Tab::Devices => "devices",
+        };
+        self.tab = tab;
+        self.engine().send(Cmd::Tab(name.to_string()));
+    }
+
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().unwrap()
+    }
+
+    fn display_value(&self, d: &Display, current: Option<u8>) -> u8 {
+        if let Some((value, at)) = self.pending.get(&d.id) {
+            if at.elapsed() < Duration::from_millis(1500) {
+                return *value;
+            }
+        }
+        current.unwrap_or(0)
+    }
+
+    /// Aplica un cambio y lo manda al motor con un pequeño throttle para no
+    /// encolar decenas de escrituras DDC mientras se arrastra el slider.
+    fn set_value(&mut self, d: &Display, pct: u8, contrast: bool) {
+        let key = format!("{}{}", d.id, if contrast { "c" } else { "b" });
+        self.pending.insert(key.clone(), (pct, Instant::now()));
+        let due = self
+            .last_send
+            .get(&key)
+            .map(|t| t.elapsed() > Duration::from_millis(110))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.last_send.insert(key, Instant::now());
+        if let Some(index) = self.index_of(&d.id) {
+            if contrast {
+                self.engine().send(Cmd::Contrast(index, pct));
+            } else {
+                self.engine().send(Cmd::Brightness(index, pct));
+            }
+        }
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.engine()
+            .latest
+            .displays
+            .iter()
+            .position(|d| d.id == id)
+    }
+
+    fn displays_tab(&mut self, ui: &mut egui::Ui) {
+        let displays = self.engine().latest.displays.clone();
+        if displays.is_empty() {
+            ui.label("No encontré pantallas.");
+            return;
+        }
+        for d in &displays {
+            let mut frame = egui::Frame::group(ui.style());
+            frame.inner_margin = egui::Margin::symmetric(14, 12);
+            frame.fill = ui.style().visuals.faint_bg_color;
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading(&d.name);
+                    if d.primary {
+                        ui.colored_label(ACCENT, "principal");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}x{} · {}",
+                                d.width,
+                                d.height,
+                                d.backend.label()
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    });
+                });
+
+                match d.brightness {
+                    Some(range) => {
+                        let current = range.percent();
+                        let mut value = self.display_value(d, Some(current));
+                        ui.horizontal(|ui| {
+                            ui.label("Brillo");
+                            let slider = ui.add(
+                                egui::Slider::new(&mut value, 0..=100)
+                                    .show_value(false)
+                                    .clamping(egui::SliderClamping::Always),
+                            );
+                            ui.label(format!("{value:>3}%"));
+                            if slider.changed() {
+                                self.set_value(d, value, false);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                for preset in [100u8, 75, 50, 25, 0] {
+                                    let button = egui::Button::new(
+                                        egui::RichText::new(format!("{preset}%")).small(),
+                                    )
+                                    .small();
+                                    if ui.add(button).clicked() {
+                                        self.set_value(d, preset, false);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("Brillo no disponible").weak());
+                    }
+                }
+
+                if let Some(range) = d.contrast {
+                    let current = range.percent();
+                    let mut value = self.display_value(d, Some(current));
+                    ui.horizontal(|ui| {
+                        ui.label("Contraste");
+                        let slider = ui.add(
+                            egui::Slider::new(&mut value, 0..=100)
+                                .show_value(false)
+                                .clamping(egui::SliderClamping::Always),
+                        );
+                        ui.label(format!("{value:>3}%"));
+                        if slider.changed() {
+                            self.set_value(d, value, true);
+                        }
+                    });
+                }
+
+                if !d.inputs.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("Entrada");
+                        let current = d
+                            .current_input
+                            .and_then(|code| d.inputs.iter().find(|i| i.code == code))
+                            .map(|i| i.label.clone())
+                            .unwrap_or_else(|| "—".to_string());
+                        let mut selected = current.clone();
+                        egui::ComboBox::from_id_salt(format!("input-{}", d.id))
+                            .selected_text(selected.clone())
+                            .show_ui(ui, |ui| {
+                                for option in &d.inputs {
+                                    ui.selectable_value(
+                                        &mut selected,
+                                        option.label.clone(),
+                                        &option.label,
+                                    );
+                                }
+                            });
+                        if selected != current {
+                            if let Some(option) = d.inputs.iter().find(|i| i.label == selected) {
+                                let code = option.code;
+                                if let Some(index) = self.index_of(&d.id) {
+                                    self.engine().send(Cmd::Input(index, code));
+                                }
+                            }
+                        }
+                    });
+                }
+
+                if let Some(error) = &d.error {
+                    ui.colored_label(WARN, error);
+                }
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn devices_tab(&mut self, ui: &mut egui::Ui) {
+        let devices = self.engine().latest.devices.clone();
+        let connected = devices.iter().filter(|d| d.connected).count();
+        ui.horizontal(|ui| {
+            ui.label(format!("{connected} conectados"));
+            ui.label(egui::RichText::new(format!("· {} emparejados", devices.len())).weak());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.checkbox(&mut self.show_offline, "Mostrar desconectados");
+            });
+        });
+        ui.add_space(6.0);
+
+        for d in devices.iter().filter(|d| d.connected || self.show_offline) {
+            let mut frame = egui::Frame::group(ui.style());
+            frame.inner_margin = egui::Margin::symmetric(14, 10);
+            frame.fill = ui.style().visuals.faint_bg_color;
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(&d.name).strong());
+                            ui.label(egui::RichText::new(d.kind.label()).small().weak());
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                d.mac_pretty(),
+                                if d.connected {
+                                    "conectado"
+                                } else {
+                                    "desconectado"
+                                }
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                        if let Some(hint) = source_label(d) {
+                            ui.label(egui::RichText::new(hint).small().weak());
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        match d.battery {
+                            Some(level) => {
+                                let color = battery_color(level);
+                                ui.label(
+                                    egui::RichText::new(format!("{level}%")).color(color).monospace(),
+                                );
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(110.0, 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                battery_bar(ui, rect, level, color);
+                            }
+                            None => {
+                                ui.label(
+                                    egui::RichText::new("sin dato de batería").small().weak(),
+                                );
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
+}
+
+/// Icono de la bandeja: lo deja el instalador en `%LOCALAPPDATA%\Farol\farol.ico`.
+fn icon_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
+    let path = base.join("Farol").join("farol.ico");
+    path.exists().then_some(path)
+}
+
+fn cache_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)?;
+    Some(base.join("Farol").join("last.json"))
+}
+
+/// Deja el último estado en disco para pintar la ventana al instante.
+fn write_cache(displays: &[Display], devices: &[BtDevice]) -> std::io::Result<()> {
+    let path = match cache_path() {
+        Some(path) => path,
+        None => return Ok(()),
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let payload = serde_json::json!({
+        "displays": displays,
+        "devices": devices,
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    std::fs::write(path, serde_json::to_vec(&payload)?)
+}
+
+fn read_cache() -> Option<(Vec<Display>, Vec<BtDevice>)> {
+    let path = cache_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let displays: Vec<Display> = serde_json::from_value(value.get("displays")?.clone()).ok()?;
+    let devices: Vec<BtDevice> = serde_json::from_value(value.get("devices")?.clone()).ok()?;
+    Some((displays, devices))
+}
+
+fn human_age(seconds: u64) -> String {
+    if seconds < 90 {
+        format!("{seconds} s")
+    } else if seconds < 5400 {
+        format!("{} min", seconds / 60)
+    } else if seconds < 172_800 {
+        format!("{} h", seconds / 3600)
+    } else {
+        format!("{} días", seconds / 86_400)
+    }
+}
+
+fn source_label(device: &BtDevice) -> Option<String> {
+    let battery = device.battery?;
+    let _ = battery;
+    match device.source.as_deref() {
+        Some("gatt") => Some("leído ahora por GATT".into()),
+        Some("windows") => Some("según Windows".into()),
+        Some("driver") => Some("driver del aparato".into()),
+        Some("cache") => device
+            .battery_age_s
+            .map(|age| format!("último dato hace {}", human_age(age))),
+        _ => None,
+    }
+}
+
+fn battery_color(level: u8) -> egui::Color32 {
+    match level {
+        0..=15 => BAD,
+        16..=40 => WARN,
+        _ => OK,
+    }
+}
+
+fn battery_bar(ui: &egui::Ui, rect: egui::Rect, level: u8, color: egui::Color32) {
+    let painter = ui.painter();
+    let rounding = egui::CornerRadius::same(3);
+    painter.rect_filled(rect, rounding, ui.style().visuals.extreme_bg_color);
+    let mut inner = rect.shrink(1.5);
+    inner.set_width(inner.width() * (level.min(100) as f32 / 100.0));
+    painter.rect_filled(inner, rounding, color);
+    painter.rect_stroke(
+        rect,
+        rounding,
+        egui::Stroke::new(1.0_f32, ui.style().visuals.widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::env::var_os("FAROL_DEBUG").is_some() {
+            eprintln!("[ui] frame");
+        }
+        if let Some(engine) = self.engine.as_mut() {
+            engine.pump();
+            if engine.latest.at.is_none() {
+                if let Some((displays, devices)) = self.latest_cache.take() {
+                    engine.latest.displays = displays;
+                    engine.latest.devices = devices;
+                }
+            }
+        }
+        let (tab1, tab2, refresh) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Num1),
+                i.modifiers.ctrl && i.key_pressed(egui::Key::Num2),
+                i.key_pressed(egui::Key::F5),
+            )
+        });
+        if tab1 {
+            self.switch_tab(Tab::Displays);
+        }
+        if tab2 {
+            self.switch_tab(Tab::Devices);
+        }
+        if refresh {
+            self.engine().send(Cmd::Refresh);
+        }
+
+        let mut tray_events = Vec::new();
+        if let Some(rx) = &self.tray {
+            while let Ok(event) = rx.try_recv() {
+                tray_events.push(event);
+            }
+        }
+        for event in tray_events {
+            match event {
+                farol::tray::TrayEvent::Show => {
+                    self.hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                farol::tray::TrayEvent::Preset(pct) => {
+                    for index in 0..self.engine().latest.displays.len() {
+                        self.engine().send(Cmd::Brightness(index, pct));
+                    }
+                }
+                farol::tray::TrayEvent::Restore => self.engine().send(Cmd::Restore),
+                farol::tray::TrayEvent::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        if !self.quitting && ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() {
+            // Cerrar la ventana la manda a la bandeja; "Salir" del menú cierra de verdad.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.heading(egui::RichText::new("Farol").color(ACCENT).size(22.0));
+                ui.label(egui::RichText::new(format!("v{}", farol::VERSION)).small().weak());
+                ui.add_space(12.0);
+                if ui
+                    .selectable_label(self.tab == Tab::Displays, "Pantallas")
+                    .clicked()
+                {
+                    self.switch_tab(Tab::Displays);
+                }
+                if ui
+                    .selectable_label(self.tab == Tab::Devices, "Bluetooth")
+                    .clicked()
+                {
+                    self.switch_tab(Tab::Devices);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Actualizar").clicked() {
+                        self.engine().send(Cmd::Refresh);
+                    }
+                    if ui.button("Restaurar perfil").clicked() {
+                        self.engine().send(Cmd::Restore);
+                    }
+                    if ui.button("Guardar perfil").clicked() {
+                        self.engine().send(Cmd::Save);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        });
+
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let note = self.engine().latest.note.clone();
+                if note.is_empty() {
+                    let when = self
+                        .engine()
+                        .latest
+                        .at
+                        .map(|t| format!("hace {:.0}s", t.elapsed().as_secs_f32()))
+                        .unwrap_or_else(|| "cargando…".to_string());
+                    ui.label(egui::RichText::new(format!("actualizado {when}")).small().weak());
+                } else {
+                    ui.label(egui::RichText::new(note).small().color(WARN));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let devices = self
+                        .engine()
+                        .latest
+                        .devices
+                        .iter()
+                        .filter(|d| d.connected)
+                        .count();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} pantallas · {devices} equipos BT",
+                            self.engine().latest.displays.len()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| match self.tab {
+                    Tab::Displays => self.displays_tab(ui),
+                    Tab::Devices => self.devices_tab(ui),
+                });
+        });
+    }
+}
+
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let name: Vec<u16> = "Farol_UI_SingleInstance\0".encode_utf16().collect();
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true;
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    farol::dpi_aware();
+    if !single_instance() {
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([780.0, 640.0])
+            .with_min_inner_size([620.0, 460.0])
+            .with_title("Farol"),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Farol",
+        options,
+        Box::new(|cc| {
+            let mut style = (*cc.egui_ctx.style()).clone();
+            style.visuals = egui::Visuals::dark();
+            style.visuals.panel_fill = egui::Color32::from_rgb(24, 24, 27);
+            style.visuals.window_fill = egui::Color32::from_rgb(28, 28, 32);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            cc.egui_ctx.set_style(style);
+            Ok(Box::new(App::new()))
+        }),
+    )
+}

@@ -1,0 +1,177 @@
+//! Batería real de dispositivos Bluetooth LE vía GATT (servicio 0x180F).
+//!
+//! El árbol PnP no publica la batería de la mayoría de los aparatos: hay que
+//! conectar al dispositivo y leer la característica `Battery Level` (0x2A19),
+//! que es lo que hace la app de Configuración de Windows. Cada lectura corre
+//! en su propio hilo con timeout, porque un aparato dormido puede colgar GATT.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use windows::Devices::Bluetooth::GenericAttributeProfile::{
+    GattCharacteristicUuids, GattCommunicationStatus, GattServiceUuids,
+};
+use windows::Devices::Bluetooth::BluetoothLEDevice;
+use windows::Storage::Streams::DataReader;
+
+const TIMEOUT: Duration = Duration::from_millis(2500);
+const TTL_OK: Duration = Duration::from_secs(90);
+const TTL_FAIL: Duration = Duration::from_secs(600);
+
+fn mac_to_u64(mac: &str) -> Option<u64> {
+    let clean: String = mac.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() != 12 {
+        return None;
+    }
+    u64::from_str_radix(&clean, 16).ok()
+}
+
+fn read_blocking(mac: &str) -> Option<u8> {
+    let address = mac_to_u64(mac)?;
+    // GATT necesita COM inicializado en este hilo.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_MULTITHREADED,
+        );
+    }
+
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(address)
+        .ok()?
+        .join()
+        .ok()?;
+    let service_uuid = GattServiceUuids::Battery().ok()?;
+    let services = device
+        .GetGattServicesForUuidAsync(service_uuid)
+        .ok()?
+        .join()
+        .ok()?;
+    if services.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let list = services.Services().ok()?;
+    if list.Size().ok()? == 0 {
+        return None;
+    }
+    let service = list.GetAt(0).ok()?;
+
+    let characteristic_uuid = GattCharacteristicUuids::BatteryLevel().ok()?;
+    let chars = service
+        .GetCharacteristicsForUuidAsync(characteristic_uuid)
+        .ok()?
+        .join()
+        .ok()?;
+    if chars.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let chars = chars.Characteristics().ok()?;
+    if chars.Size().ok()? == 0 {
+        return None;
+    }
+    let characteristic = chars.GetAt(0).ok()?;
+
+    let result = characteristic.ReadValueAsync().ok()?.join().ok()?;
+    if result.Status().ok()? != GattCommunicationStatus::Success {
+        return None;
+    }
+    let buffer = result.Value().ok()?;
+    let reader = DataReader::FromBuffer(&buffer).ok()?;
+    let level = reader.ReadByte().ok()?;
+    (level <= 100).then_some(level)
+}
+
+/// Lectura con timeout duro: si el aparato no responde, devolvemos `None`
+/// en vez de dejar la UI esperando.
+pub fn read_battery(mac: &str, timeout: Duration) -> Option<u8> {
+    let (tx, rx) = mpsc::channel();
+    let target = mac.to_string();
+    std::thread::Builder::new()
+        .name("farol-gatt".into())
+        .spawn(move || {
+            let _ = tx.send(read_blocking(&target));
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+#[derive(Default)]
+pub struct BatteryCache {
+    entries: HashMap<String, (Instant, Option<u8>)>,
+}
+impl BatteryCache {
+    /// Devuelve la batería cacheada o la lee del dispositivo si toca.
+    pub fn get(&mut self, mac: &str, live: bool) -> Option<u8> {
+        if let Some((at, value)) = self.entries.get(mac) {
+            let ttl = if value.is_some() { TTL_OK } else { TTL_FAIL };
+            if at.elapsed() < ttl {
+                return *value;
+            }
+            if !live {
+                return *value;
+            }
+        } else if !live {
+            return None;
+        }
+        let value = read_battery(mac, TIMEOUT);
+        self.entries.insert(mac.to_string(), (Instant::now(), value));
+        value
+    }
+
+    pub fn forget(&mut self, mac: &str) {
+        self.entries.remove(mac);
+    }
+}
+
+/// Lee la batería de varios aparatos en paralelo y devuelve sólo los que
+/// contestaron antes del deadline: así la UI no espera de a uno.
+pub fn read_batteries(macs: &[String], deadline: Duration) -> HashMap<String, u8> {
+    let mut out = HashMap::new();
+    if macs.is_empty() {
+        return out;
+    }
+    let (tx, rx) = mpsc::channel();
+    for mac in macs {
+        let tx = tx.clone();
+        let target = mac.clone();
+        let _ = std::thread::Builder::new()
+            .name("farol-gatt".into())
+            .spawn(move || {
+                let value = read_blocking(&target);
+                let _ = tx.send((target, value));
+            });
+    }
+    drop(tx);
+    let until = Instant::now() + deadline;
+    while let Ok((mac, value)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        if let Some(level) = value {
+            out.insert(mac, level);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mac_address() {
+        assert_eq!(mac_to_u64("d3c221960531"), Some(0xD3C221960531));
+        assert_eq!(mac_to_u64("D3:C2:21:96:05:31"), Some(0xD3C221960531));
+        assert_eq!(mac_to_u64("nope"), None);
+    }
+
+    #[test]
+    fn live_battery_probe() {
+        // No falla si no hay dispositivos BLE con batería: sólo reporta.
+        let mut cache = BatteryCache::default();
+        for device in crate::bt::devices() {
+            if !device.connected {
+                continue;
+            }
+            let level = cache.get(&device.mac, true);
+            eprintln!("{} → {:?}", device.name, level);
+        }
+    }
+}
