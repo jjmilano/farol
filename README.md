@@ -86,7 +86,8 @@ farol gatt <mac>                servicios y características GATT de un aparato
 
 - Detección automática de cambios de pantalla (hot-plug) en vez de "Actualizar".
 - Atajos globales para subir/bajar brillo.
-- Instalador Inno Setup compilado y firmado (`installer/farol.iss` está listo para compilar).- **Batería de auriculares Bluetooth clásicos:** Windows la muestra en Configuración, pero la obtiene del canal HFP (manos libres) del stack de audio, que no tiene API pública. En esos aparatos Farol muestra el último dato leído o "sin dato". Los BLE (mouse, teclados, controles) sí se leen en vivo por GATT.
+- Instalador Inno Setup compilado y firmado (`installer/farol.iss` está listo para compilar).
+- **Batería de auriculares Bluetooth clásicos:** Windows la muestra en Configuración, pero la obtiene del canal HFP (manos libres) del stack de audio, que no tiene API pública. En esos aparatos Farol muestra el último dato leído o "sin dato". Los BLE (mouse, teclados, controles) sí se leen en vivo por GATT.
 - Icono animado en la bandeja y notificación de batería baja (el umbral ya está en la config).
 
 ## Licencia
