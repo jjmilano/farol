@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -33,6 +34,7 @@ enum Cmd {
     Save,
     Restore,
     Tab(String),
+    ReadWindows,
 }
 
 #[derive(Default)]
@@ -82,12 +84,30 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
     let mut note = String::new();
     let poll = Duration::from_millis(config.poll_ms.max(1500));
     let mut devices = farol::devices_with_battery(&mut cache, &mut config, true);
+    // Niveles leídos de la UI de Windows, por nombre. Se reaplican en cada
+    // refresco porque el sondeo normal no puede leerlos.
+    let uia_levels: Arc<Mutex<HashMap<String, u8>>> = Arc::new(Mutex::new(HashMap::new()));
+    let uia_for_emit = uia_levels.clone();
 
-    let emit = |displays: &Displays, devices: &[BtDevice], note: &str| Snapshot {
-        displays: displays.items.clone(),
-        devices: devices.to_vec(),
-        note: note.to_string(),
-        at: Some(Instant::now()),
+    let emit = move |displays: &Displays, devices: &[BtDevice], note: &str| {
+        let mut devices = devices.to_vec();
+        if let Ok(levels) = uia_for_emit.lock() {
+            for device in devices.iter_mut() {
+                if device.battery.is_some() {
+                    continue;
+                }
+                if let Some(level) = levels.get(&device.name) {
+                    device.battery = Some(*level);
+                    device.source = Some("windows-uia".to_string());
+                }
+            }
+        }
+        Snapshot {
+            displays: displays.items.clone(),
+            devices,
+            note: note.to_string(),
+            at: Some(Instant::now()),
+        }
     };
     let _ = write_cache(&displays.items, &devices);
     if std::env::var_os("FAROL_DEBUG").is_some() {
@@ -102,6 +122,57 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
         }
     }
     let _ = tx.send(emit(&displays, &devices, &note));
+
+    // Si hay aparatos de audio conectados sin nivel, se le pregunta a Windows
+    // una vez al arrancar (en segundo plano, para no trabar la UI).
+    if devices.iter().any(|d| d.connected && d.battery.is_none()) {
+        let tx_bg = tx.clone();
+        let displays_bg = displays.items.clone();
+        let mut devices_bg = devices.clone();
+        let levels_bg = uia_levels.clone();
+        let mut config_bg = config.clone();
+        std::thread::Builder::new()
+            .name("farol-uia".into())
+            .spawn(move || {
+                if !farol::uia_battery::settings_open() {
+                    farol::uia_battery::open_settings();
+                }
+                let readings = farol::uia_battery::read_with_retry();
+                let mut updated = 0;
+                for device in devices_bg.iter_mut() {
+                    if device.battery.is_some() {
+                        continue;
+                    }
+                    if let Some(level) = farol::uia_battery::find_level(&readings, &device.name) {
+                        device.battery = Some(level);
+                        device.source = Some("windows-uia".to_string());
+                        if let Ok(mut levels) = levels_bg.lock() {
+                            levels.insert(device.name.clone(), level);
+                        }
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        config_bg.bt_battery.insert(
+                            device.mac.clone(),
+                            farol::config::StoredBattery { level, at: now },
+                        );
+                        updated += 1;
+                    }
+                }
+                farol::uia_battery::park();
+                if updated > 0 {
+                    let _ = config_bg.save();
+                    let _ = tx_bg.send(Snapshot {
+                        displays: displays_bg,
+                        devices: devices_bg,
+                        note: String::new(),
+                        at: Some(Instant::now()),
+                    });
+                }
+            })
+            .ok();
+    }
 
     loop {
         match rx.recv_timeout(poll) {
@@ -133,6 +204,48 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
                 };
                 let _ = tx.send(emit(&displays, &devices, &note));
             }
+            Ok(Cmd::ReadWindows) => {
+                note = "leyendo la batería de Windows…".to_string();
+                let _ = tx.send(emit(&displays, &devices, &note));
+                if !farol::uia_battery::settings_open() {
+                    farol::uia_battery::open_settings();
+                }
+                let readings = farol::uia_battery::read_with_retry();
+                let mut updated = 0;
+                for device in devices.iter_mut() {
+                    if device.battery.is_some() {
+                        continue;
+                    }
+                    if let Some(level) = farol::uia_battery::find_level(&readings, &device.name) {
+                        device.battery = Some(level);
+                        device.source = Some("windows-uia".to_string());
+                        device.battery_age_s = Some(0);
+                        // Persistir para el próximo arranque.
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        config.bt_battery.insert(
+                            device.mac.clone(),
+                            farol::config::StoredBattery { level, at: now },
+                        );
+                        updated += 1;
+                    }
+                }
+                if updated > 0 {
+                    let _ = config.save();
+                }
+                farol::uia_battery::park();
+                note = if updated > 0 {
+                    format!("batería leída de Windows para {updated} dispositivo(s)")
+                } else if readings.is_empty() {
+                    "Windows no expuso la lista de dispositivos".to_string()
+                } else {
+                    "Windows no muestra batería para estos aparatos".to_string()
+                };
+                let _ = write_cache(&displays.items, &devices);
+                let _ = tx.send(emit(&displays, &devices, &note));
+            }
             Ok(cmd) => {
                 match cmd {
                     Cmd::Brightness(index, pct) => {
@@ -159,7 +272,7 @@ fn worker(rx: Receiver<Cmd>, tx: Sender<Snapshot>, mut config: Config) {
                             Err(e) => format!("{}: {e}", displays.items[index].name),
                         };
                     }
-                    Cmd::Refresh | Cmd::Save | Cmd::Restore => {}
+                    Cmd::Refresh | Cmd::Save | Cmd::Restore | Cmd::ReadWindows => {}
                     Cmd::Tab(name) => {
                         config.last_tab = Some(name);
                         let _ = config.save();
@@ -198,6 +311,9 @@ struct App {
     popup_pos: Option<[f32; 2]>,
     popup_size: [f32; 2],
     popup_close_at: Option<Instant>,
+    /// Punto de anclaje del panel (arriba del icono de la bandeja), en puntos.
+    popup_anchor: Option<[f32; 2]>,
+    read_triggered: bool,
     mode: Mode,
 }
 
@@ -236,6 +352,23 @@ impl App {
         }
     }
 
+    /// Recalcula posición y tamaño del panel a partir del ancla (el icono),
+    /// dejándolo siempre dentro de la pantalla del monitor actual.
+    fn place_popup(&mut self, ctx: &egui::Context) {
+        let anchor = match self.popup_anchor {
+            Some(anchor) => anchor,
+            None => return,
+        };
+        let screen = ctx
+            .input(|i| i.viewport().monitor_size)
+            .map(|size| [size.x, size.y])
+            .unwrap_or([anchor[0], anchor[1]]);
+        let [w, h] = self.popup_size;
+        let x = (anchor[0] - w + 16.0).clamp(8.0, (screen[0] - w - 8.0).max(8.0));
+        let y = (anchor[1] - h - 10.0).clamp(8.0, (screen[1] - h - 8.0).max(8.0));
+        self.popup_pos = Some([x, y]);
+    }
+
     fn enter_popup(&mut self, ctx: &egui::Context) {
         self.mode = Mode::Popup;
         self.hidden = false;
@@ -260,6 +393,7 @@ impl App {
     fn leave_popup(&mut self, ctx: &egui::Context) {
         self.mode = Mode::Popup;
         self.popup_pos = None;
+        self.popup_anchor = None;
         self.popup_close_at = None;
         self.hidden = true;
         farol::tray::PANEL_VISIBLE.store(false, Ordering::Relaxed);
@@ -609,6 +743,22 @@ fn popup_ui(
     if !any {
         ui.label(egui::RichText::new("ninguno conectado").small().weak());
     }
+    // Aparatos conectados sin nivel: Windows sí lo sabe para los de audio.
+    let missing = devices
+        .iter()
+        .filter(|d| d.connected && d.battery.is_none())
+        .count();
+    if missing > 0 {
+        if ui
+            .small_button("Leer batería de Windows")
+            .on_hover_text(
+                "Los auriculares clásicos no exponen su nivel por API: Windows lo muestra en Configuración y Farol lo lee de ahí.",
+            )
+            .clicked()
+        {
+            let _ = tx.send(Cmd::ReadWindows);
+        }
+    }
 
     ui.add_space(6.0);
     ui.separator();
@@ -738,6 +888,10 @@ impl eframe::App for App {
         }
         if let Some(engine) = self.engine.as_mut() {
             engine.pump();
+            if std::env::var_os("FAROL_READ_WINDOWS").is_some() && !self.read_triggered {
+                self.read_triggered = true;
+                engine.send(Cmd::ReadWindows);
+            }
             if engine.latest.at.is_none() {
                 if let Some((displays, devices)) = self.latest_cache.take() {
                     engine.latest.displays = displays;
@@ -804,18 +958,14 @@ impl eframe::App for App {
                             .iter()
                             .filter(|d| d.connected)
                             .count();
-                    let height = (120.0 + 26.0 * items as f32).clamp(190.0, 520.0);
+                    // Arranca con un alto estimado; después se ajusta al
+                    // contenido real medido en el frame.
+                    self.popup_size = [POPUP_WIDTH, (120.0 + 22.0 * items as f32).clamp(150.0, 560.0)];
                     // Las coordenadas de Win32 vienen en píxeles físicos; egui
-                    // trabaja en puntos lógicos. Sin esta división el panel
-                    // aparece corrido (o fuera de pantalla) con DPI > 100%.
+                    // trabaja en puntos lógicos.
                     let scale = ctx.pixels_per_point().max(0.5);
-                    let x = x as f32 / scale;
-                    let y = y as f32 / scale;
-                    self.popup_size = [POPUP_WIDTH, height];
-                    self.popup_pos = Some([
-                        (x - POPUP_WIDTH + 24.0).max(8.0),
-                        (y - height - 12.0).max(8.0),
-                    ]);
+                    self.popup_anchor = Some([x as f32 / scale, y as f32 / scale]);
+                    self.place_popup(ctx);
                     self.enter_popup(ctx);
                 }
                 farol::tray::TrayEvent::PopupClose => {
@@ -858,6 +1008,7 @@ impl eframe::App for App {
                 self.popup_close_at = None;
             }
             let mut action = PopupAction::None;
+            let mut content_height = 0.0_f32;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
@@ -870,7 +1021,20 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     action = popup_ui(ui, &displays, &devices, &tx);
+                    content_height = ui.min_rect().height() + 20.0;
                 });
+            // Ajustar la ventana al contenido medido: así no queda cortado ni
+            // con un montón de aire abajo.
+            if (content_height - self.popup_size[1]).abs() > 2.0 && content_height > 40.0 {
+                self.popup_size = [POPUP_WIDTH, content_height];
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    self.popup_size.into(),
+                ));
+                self.place_popup(ctx);
+                if let Some(pos) = self.popup_pos {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.into()));
+                }
+            }
             if action == PopupAction::OpenMain {
                 self.mode = Mode::Main;
                 self.popup_pos = None;

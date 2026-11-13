@@ -7,6 +7,8 @@ pub mod bt_gatt;
 pub mod bt_status;
 pub mod config;
 pub mod ddc;
+pub mod bt_vendor;
+pub mod uia_battery;
 pub mod gatt_dump;
 pub mod hfp;
 pub mod monitor;

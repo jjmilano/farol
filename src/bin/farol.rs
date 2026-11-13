@@ -175,9 +175,48 @@ fn main() {
         }
         "gatt" => {
             if let Some(mac) = rest.first() {
-                print!("{}", farol::gatt_dump::dump(mac));
+                if rest.get(1).copied() == Some("probe") {
+                    print!("{}", farol::gatt_dump::probe(mac));
+                } else {
+                    print!("{}", farol::gatt_dump::dump(mac));
+                }
             } else {
-                eprintln!("faltó la MAC: farol gatt 24b231f3f8be");
+                eprintln!("faltó la MAC: farol gatt 24b231f3f8be [probe]");
+            }
+        }
+        "uia" => {
+            if rest.first().copied() == Some("open") {
+                farol::uia_battery::open_settings();
+            }
+            if rest.get(1).copied() == Some("debug") || rest.first().copied() == Some("debug") {
+                for line in farol::uia_battery::debug_dump() {
+                    println!("{line}");
+                }
+                return;
+            }
+            let readings = farol::uia_battery::read_devices();
+            if readings.is_empty() {
+                println!("sin lecturas (¿Configuración cerrada?)");
+            }
+            for reading in readings {
+                println!(
+                    "{:32} {}",
+                    reading.name,
+                    reading
+                        .level
+                        .map(|level| format!("{level}%"))
+                        .unwrap_or_else(|| "—".into())
+                );
+            }
+        }
+        "vendor" => {
+            if let Some(mac) = rest.first() {
+                match rest.get(1).copied() {
+                    Some("spp") => print!("{}", farol::bt_vendor::spp_probe(mac)),
+                    _ => print!("{}", farol::bt_vendor::poke(mac)),
+                }
+            } else {
+                eprintln!("faltó la MAC: farol vendor <mac> [spp]");
             }
         }
         "hfp" => {

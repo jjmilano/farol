@@ -33,6 +33,10 @@ windows = { version = "0.62", features = [
     "Devices_Bluetooth_Rfcomm",
     "Networking_Sockets",
     "Win32_System_Com",
+    "Win32_UI",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Variant",
 ] }
 windows-future = "0.3"
 windows-collections = "0.3"
