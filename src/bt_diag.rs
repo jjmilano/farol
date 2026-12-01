@@ -13,6 +13,7 @@ use windows_collections::IIterable;
 use crate::bt;
 use crate::bt_gatt::read_battery;
 
+#[derive(Clone)]
 pub struct AepRow {
     pub name: String,
     pub address: String,
@@ -24,8 +25,8 @@ pub struct AepRow {
 fn prop_u32(info: &DeviceInformation, key: &str) -> Option<u32> {
     let props = info.Properties().ok()?;
     let value = props.Lookup(&HSTRING::from(key)).ok()?;
-    if let Some(dbg) = debug_value(&value, key) {
-        eprintln!("{dbg}");
+    if std::env::var_os("FAROL_DEBUG").is_some() {
+        if let Some(dbg) = debug_value(&value, key) { eprintln!("{dbg}"); }
     }
     let reference: IReference<u32> = value.cast().ok()?;
     reference.Value().ok()
@@ -67,8 +68,37 @@ fn prop_string(_info: &DeviceInformation, _key: &str) -> Option<String> {
     None
 }
 
+// Caché de consultas al servicio de descubrimiento de Windows.
+static AEP_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(std::time::Instant, Vec<AepRow>)>>> =
+    std::sync::OnceLock::new();
+
+/// La actualización explícita del usuario solicita una lectura fresca.
+pub fn invalidate_aep_cache() {
+    if let Ok(mut cached) = AEP_CACHE.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *cached = None;
+    }
+}
+
 /// Association endpoints de Bluetooth con lo que publica el sistema.
 pub fn aep_rows() -> Vec<AepRow> {
+    use std::time::{Duration, Instant};
+    let cache = AEP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    // FindAllAsync puede activar descubrimiento de endpoints; no repetirlo
+    // con cada ciclo de actualización de la interfaz.
+    if let Ok(mut cached) = cache.lock() {
+        if let Some((at, rows)) = cached.as_ref() {
+            if at.elapsed() < Duration::from_secs(120) {
+                return rows.clone();
+            }
+        }
+        let rows = aep_rows_uncached();
+        *cached = Some((Instant::now(), rows.clone()));
+        return rows;
+    }
+    Vec::new()
+}
+
+fn aep_rows_uncached() -> Vec<AepRow> {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(
             None,
@@ -127,8 +157,8 @@ pub fn aep_rows() -> Vec<AepRow> {
                             Ok(value) => value,
                             Err(_) => break,
                         };
-                        if let Some(line) = debug_value(&value, &key) {
-                            eprintln!("{line}");
+                        if std::env::var_os("FAROL_DEBUG").is_some() {
+                            if let Some(line) = debug_value(&value, &key) { eprintln!("{line}"); }
                         }
                         let as_u32 = value
                             .cast::<IReference<u32>>()
@@ -142,10 +172,17 @@ pub fn aep_rows() -> Vec<AepRow> {
                             .cast::<IReference<u64>>()
                             .ok()
                             .and_then(|r| r.Value().ok());
-                        battery_from_map = as_u32
-                            .or_else(|| as_u16.map(u32::from))
-                            .or_else(|| as_u64.map(|v| v as u32))
-                            .or(battery_from_map);
+                        // Sólo propiedades explícitas de batería; intensidad de
+                        // señal u otras cifras no son porcentajes de batería.
+                        if lower == "system.devices.batterylife"
+                            || lower == "system.devices.aep.bluetooth.battery"
+                        {
+                            battery_from_map = as_u32
+                                .or_else(|| as_u16.map(u32::from))
+                                .or_else(|| as_u64.and_then(|v| u32::try_from(v).ok()))
+                                .filter(|v| *v <= 100)
+                                .or(battery_from_map);
+                        }
                         keys.push(key);
                     } else if lower.contains("address") {
                         keys.push(key);
@@ -157,8 +194,7 @@ pub fn aep_rows() -> Vec<AepRow> {
             }
         }
         let battery = battery_from_map
-            .or_else(|| prop_u32(&info, "System.Devices.BatteryPlusCharging"))
-            .or_else(|| prop_u32(&info, "System.Devices.BatteryLife"));
+            .or_else(|| prop_u32(&info, "System.Devices.BatteryLife").filter(|v| *v <= 100));
         rows.push(AepRow {
             name: info.Name().map(|n| n.to_string()).unwrap_or_default(),
             address: prop_string(&info, "System.Devices.Aep.DeviceAddress").unwrap_or_default(),

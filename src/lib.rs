@@ -2,6 +2,7 @@
 //! de los dispositivos Bluetooth, en Rust y sin WebView.
 
 pub mod bt;
+pub mod battery_alerts;
 pub mod bt_diag;
 pub mod bt_gatt;
 pub mod bt_status;
@@ -48,7 +49,7 @@ pub fn devices_with_battery(
         .unwrap_or(0);
     for device in list.iter_mut() {
         if let Some(state) = states.get(&device.mac) {
-            device.connected = *state;
+            device.set_connection(Some(*state));
         }
     }
     if std::env::var_os("FAROL_DEBUG").is_some() {
@@ -63,13 +64,19 @@ pub fn devices_with_battery(
             eprintln!("[bt] pnp {:?} conectado={}", device.name, device.connected);
         }
     }
+    let mut name_counts = std::collections::HashMap::new();
+    for device in &list { *name_counts.entry(device.name.to_lowercase()).or_insert(0usize) += 1; }
     for device in list.iter_mut() {
-        let row = aep
-            .iter()
-            .find(|row| row.name.eq_ignore_ascii_case(&device.name));
+        // Sin dirección fiable, un nombre duplicado no identifica un aparato.
+        let mut matching = aep.iter().filter(|row| row.name.eq_ignore_ascii_case(&device.name));
+        let row = matching.next().filter(|_| matching.next().is_none())
+            .filter(|_| name_counts.get(&device.name.to_lowercase()) == Some(&1));
         if let Some(row) = row {
-            if let Some(connected) = row.connected {
-                device.connected = connected;
+            // La consulta por dirección es más precisa que coincidir por nombre.
+            if !states.contains_key(&device.mac) {
+                if let Some(connected) = row.connected {
+                    device.set_connection(Some(connected));
+                }
             }
             if device.battery.is_none() {
                 if let Some(level) = row.battery.filter(|level| *level <= 100) {
@@ -87,16 +94,7 @@ pub fn devices_with_battery(
         .map(|d| d.mac.clone())
         .collect();
     if live && !pending.is_empty() {
-        let cached: Vec<String> = pending
-            .iter()
-            .filter(|mac| cache.get(mac, false).is_some())
-            .cloned()
-            .collect();
-        let to_read: Vec<String> = pending
-            .into_iter()
-            .filter(|mac| !cached.contains(mac))
-            .collect();
-        let found = bt_gatt::read_batteries(&to_read, std::time::Duration::from_millis(1200));
+        let found = cache.read_many(&pending, std::time::Duration::from_millis(1200));
         for device in list.iter_mut() {
             if device.battery.is_none() && !device.connected {
                 continue;
@@ -104,8 +102,9 @@ pub fn devices_with_battery(
             if device.battery.is_some() {
                 continue;
             }
-            if let Some(level) = found.get(&device.mac) {
+            if let Some((level, age)) = found.get(&device.mac) {
                 device.battery = Some(*level);
+                device.battery_age_s = Some(*age);
                 device.source = Some("gatt".into());
             }
         }
@@ -117,10 +116,11 @@ pub fn devices_with_battery(
         match device.battery {
             Some(level) => {
                 let stored = cfg.bt_battery.get(&device.mac);
-                if stored.map(|s| s.level != level).unwrap_or(true) {
+                let sampled_at = now.saturating_sub(device.battery_age_s.unwrap_or(0));
+                if stored.map(|s| s.level != level || sampled_at.saturating_sub(s.at) >= 60).unwrap_or(true) {
                     cfg.bt_battery.insert(
                         device.mac.clone(),
-                        config::StoredBattery { level, at: now },
+                        config::StoredBattery { level, at: sampled_at },
                     );
                     dirty = true;
                 }
@@ -156,3 +156,5 @@ pub fn snapshot() -> serde_json::Value {
         "devices": devices,
     })
 }
+
+pub mod usb;

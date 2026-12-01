@@ -9,7 +9,8 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 
@@ -18,15 +19,15 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
-    NOTIFYICON_VERSION_4,
+    NOTIFYICON_VERSION_4, NIF_INFO, NIIF_INFO,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, LoadImageW, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_NULL,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     SW_HIDE, SW_SHOWNOACTIVATE, IMAGE_ICON, LR_LOADFROMFILE, MF_SEPARATOR, MF_STRING,
 };
 
@@ -67,12 +68,28 @@ pub fn hovering() -> bool {
     HOVERING.load(Ordering::Relaxed)
 }
 
-/// Reloj monotónico del proceso, para cooldowns.
-fn start_of_process() -> std::time::Instant {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    *START.get_or_init(std::time::Instant::now)
-}
 static TRAY_HWND: OnceLock<isize> = OnceLock::new();
+
+/// Solicita una notificación discreta a Windows. El sistema puede silenciarla
+/// por las preferencias de notificaciones o por el modo de concentración.
+pub fn notify(title: &str, message: &str) -> bool {
+    let Some(hwnd) = TRAY_HWND.get() else { return false; };
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = *hwnd as HWND;
+        data.uID = 1;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        for (slot, value) in data.szInfoTitle.iter_mut().take(63).zip(title.encode_utf16()) {
+            *slot = value;
+        }
+        for (slot, value) in data.szInfo.iter_mut().take(255).zip(message.encode_utf16()) {
+            *slot = value;
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+    }
+}
 /// Mensaje que Windows broadcast cuando reinicia el shell: hay que re-agregar
 /// el icono o queda invisible hasta el próximo arranque.
 static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
@@ -140,17 +157,7 @@ pub fn show_main(visible: bool) {
         }
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         ShowWindow(hwnd, cmd);
-        if visible {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+
     }
 }
 
@@ -200,28 +207,31 @@ unsafe extern "system" fn wnd_proc(
             let y = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
             trace(&format!("evento 0x{event:04X} x={x} y={y}"));
             match event {
+                // Clic izquierdo: abre la ventana de Farol.
                 NIN_SELECT => {
                     if let Some(tx) = SENDER.get() {
-                        let mut point = POINT { x: 0, y: 0 };
-                        GetCursorPos(&mut point);
-                        let _ = tx.send(TrayEvent::PopupOpen(point.x, point.y));
+                        let _ = tx.send(TrayEvent::Show);
                     }
                 }
+                // Hover real: Windows lo manda recién cuando el mouse se queda
+                // quieto sobre el icono (la misma demora que un tooltip). Antes
+                // un temporizador abría el panel apenas el cursor rozaba el
+                // icono o la flechita de iconos ocultos.
                 NIN_POPUPOPEN => {
+                    if lbutton_down() {
+                        return 0;
+                    }
+                    HOVERING.store(true, Ordering::Relaxed);
+                    POPUP_SENT.store(true, Ordering::Relaxed);
                     if let Some(tx) = SENDER.get() {
-                        let _ = tx.send(TrayEvent::PopupOpen(x, y));
+                        let (ax, ay) = icon_anchor().unwrap_or((x, y));
+                        let _ = tx.send(TrayEvent::PopupOpen(ax, ay));
                     }
                 }
                 NIN_POPUPCLOSE => {
+                    HOVERING.store(false, Ordering::Relaxed);
                     if let Some(tx) = SENDER.get() {
                         let _ = tx.send(TrayEvent::PopupClose);
-                    }
-                }
-                0x0202 /* WM_LBUTTONUP */ => {
-                    if let Some(tx) = SENDER.get() {
-                        let mut point = POINT { x: 0, y: 0 };
-                        GetCursorPos(&mut point);
-                        let _ = tx.send(TrayEvent::PopupOpen(point.x, point.y));
                     }
                 }
                 0x0205 /* WM_RBUTTONUP */ => show_menu(hwnd),
@@ -287,38 +297,97 @@ unsafe fn check_hover() {
     if GetCursorPos(&mut point) == 0 {
         return;
     }
-    // Margen generoso: en Windows 11 el icono se agranda y desplaza a los
-    // vecinos apenas el cursor se le acerca, así que el rect de hace 120 ms
-    // queda corto. Sin esto, el hover entra y sale en el mismo segundo.
-    let margin = 44;
+    // Un pequeño margen evita parpadeos sin activar el panel sobre iconos vecinos.
+    let margin = 4;
     let inside = point.x >= rect.left - margin
         && point.x < rect.right + margin
         && point.y >= rect.top - margin
         && point.y < rect.bottom + margin;
-    static LAST_RECT: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-    let signature = (rect.left as isize) << 40 | (rect.top as isize) << 20 | rect.right as isize;
-    if LAST_RECT.swap(signature, Ordering::Relaxed) != signature {
-        trace(&format!(
-            "rect icono: {},{}-{},{} cursor {},{}",
-            rect.left, rect.top, rect.right, rect.bottom, point.x, point.y
-        ));
-    }
-    HOVERING.store(inside, Ordering::Relaxed);
+    // El rect del icono a veces salta entre el icono y la flechita de ocultos:
+    // solo cuenta como hover si el rect es el mismo que en el chequeo anterior.
+    let packed = ((rect.left as i64) << 32) | (rect.top as u32 as i64);
+    let stable = LAST_RECT.swap(packed, Ordering::Relaxed) == packed;
+    let inside = inside && stable && !lbutton_down();
+    let was_inside = HOVERING.swap(inside, Ordering::Relaxed);
     if inside {
-        // Abrir cada vez que el cursor está sobre el icono y el panel no está
-        // visible: si se cerró por tiempo y el cursor sigue ahí, vuelve.
-        // Cooldown para no martillar el canal si el panel tarda en aparecer.
-        static LAST_OPEN: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let now = start_of_process().elapsed().as_millis() as u64;
-        let previous = LAST_OPEN.load(Ordering::Relaxed);
-        let panel_visible = PANEL_VISIBLE.load(Ordering::Relaxed);
-        if !panel_visible && now.saturating_sub(previous) > 900 {
-            LAST_OPEN.store(now, Ordering::Relaxed);
-            trace("hover: pedir panel");
+        // Respaldo por si Windows no manda NIN_POPUPOPEN: abrir recién tras
+        // ~0,7 s de mouse quieto sobre el icono, nunca al primer roce.
+        let ticks = INSIDE_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if ticks == 6 && !POPUP_SENT.swap(true, Ordering::Relaxed) {
             if let Some(tx) = SENDER.get() {
                 let _ = tx.send(TrayEvent::PopupOpen(rect.right, rect.top));
             }
+        }
+    } else {
+        INSIDE_TICKS.store(0, Ordering::Relaxed);
+        if was_inside {
+            POPUP_SENT.store(false, Ordering::Relaxed);
+            if let Some(tx) = SENDER.get() {
+                let _ = tx.send(TrayEvent::PopupClose);
+            }
+        }
+    }
+}
+
+static LAST_RECT: AtomicI64 = AtomicI64::new(0);
+static INSIDE_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Ya se pidió abrir el panel en este hover (evita abrirlo dos veces).
+static POPUP_SENT: AtomicBool = AtomicBool::new(false);
+
+/// Con el botón izquierdo apretado (por ejemplo, abriendo la flechita de
+/// iconos ocultos) no se abre el panel.
+fn lbutton_down() -> bool {
+    unsafe { (GetAsyncKeyState(0x01 /* VK_LBUTTON */) as u16 & 0x8000) != 0 }
+}
+
+/// Esquina superior derecha del icono, para anclar el panel.
+fn icon_anchor() -> Option<(i32, i32)> {
+    unsafe {
+        let hwnd = *TRAY_HWND.get()? as HWND;
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            guidItem: windows_sys::core::GUID::from_u128(0),
+        };
+        let mut rect: RECT = std::mem::zeroed();
+        (Shell_NotifyIconGetRect(&identifier, &mut rect) >= 0).then_some((rect.right, rect.top))
+    }
+}
+
+/// Saca (o devuelve) el botón de Farol de la barra de tareas.
+///
+/// En la bandeja la ventana sigue viva fuera de pantalla para que la UI
+/// procese eventos; como ventana de herramientas no tiene botón en la barra
+/// de tareas ni aparece en Alt+Tab.
+pub fn set_taskbar_button(show: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        IsWindowVisible, SW_SHOWNOACTIVATE as SHOW_NA,
+    };
+    unsafe {
+        let title = wide("Farol");
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let wanted = if show {
+            (style | WS_EX_APPWINDOW) & !WS_EX_TOOLWINDOW
+        } else {
+            (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        };
+        if wanted == style {
+            return;
+        }
+        // La barra de tareas solo relee el estilo al ocultar y volver a mostrar.
+        let visible = IsWindowVisible(hwnd) != 0;
+        if visible {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize);
+        if visible {
+            ShowWindow(hwnd, SHOW_NA);
         }
     }
 }
@@ -390,7 +459,7 @@ pub fn start(icon_path: Option<PathBuf>) -> Option<Receiver<TrayEvent>> {
                 ));
                 return;
             }
-            let title = wide("Farol");
+            let title = wide("FarolTrayWindow");
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),

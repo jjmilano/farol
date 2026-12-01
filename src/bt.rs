@@ -23,6 +23,14 @@ const DEVPKEY_DEVICE_BATTERY_LEVEL: DEVPROPKEY = DEVPROPKEY {
     pid: 2,
 };
 
+/// `{104EA319-6EE2-4701-BD47-8DDBF425BBE5}` pid 2: nivel que el perfil
+/// manos libres (HFP, nodo "Hands-Free AG") recibe del auricular. Es de donde
+/// Configuración saca la batería de auriculares clásicos como los HAYLOU.
+const DEVPKEY_BLUETOOTH_HFP_BATTERY: DEVPROPKEY = DEVPROPKEY {
+    fmtid: windows_sys::core::GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5),
+    pid: 2,
+};
+
 const DEVPKEY_DEVICE_CONTAINER_ID: DEVPROPKEY = DEVPROPKEY {
     fmtid: windows_sys::core::GUID::from_u128(0x8c7ed206_3f8a_4827_b3ab_ae9e1faefc6c),
     pid: 2,
@@ -48,12 +56,17 @@ fn wide_string(buf: &[u8]) -> String {
 /// Lee `DEVPKEY_Device_BatteryLevel` sin asumir el tipo: el driver la publica
 /// como BYTE, UINT16 o UINT32 según el aparato.
 unsafe fn battery_of(set: HDEVINFO, info: &SP_DEVINFO_DATA) -> Option<u8> {
+    read_level(set, info, &DEVPKEY_DEVICE_BATTERY_LEVEL)
+        .or_else(|| read_level(set, info, &DEVPKEY_BLUETOOTH_HFP_BATTERY))
+}
+
+unsafe fn read_level(set: HDEVINFO, info: &SP_DEVINFO_DATA, key: &DEVPROPKEY) -> Option<u8> {
     let mut kind = 0u32;
     let mut needed = 0u32;
     SetupDiGetDevicePropertyW(
         set,
         info,
-        &DEVPKEY_DEVICE_BATTERY_LEVEL,
+        key,
         &mut kind,
         std::ptr::null_mut(),
         0,
@@ -67,7 +80,7 @@ unsafe fn battery_of(set: HDEVINFO, info: &SP_DEVINFO_DATA) -> Option<u8> {
     if SetupDiGetDevicePropertyW(
         set,
         info,
-        &DEVPKEY_DEVICE_BATTERY_LEVEL,
+        key,
         &mut kind,
         buf.as_mut_ptr(),
         needed,
@@ -228,6 +241,9 @@ pub struct BtDevice {
     pub name: String,
     pub mac: String,
     pub connected: bool,
+    /// False cuando Windows no confirmó el estado de conexión.
+    #[serde(default)]
+    pub connection_known: bool,
     pub battery: Option<u8>,
     pub kind: Kind,
     /// De dónde salió la batería: driver, windows, gatt o cache.
@@ -239,6 +255,12 @@ pub struct BtDevice {
 }
 
 impl BtDevice {
+    /// El estado solo se conoce cuando Windows lo confirma explícitamente.
+    pub fn set_connection(&mut self, state: Option<bool>) {
+        self.connection_known = state.is_some();
+        self.connected = state.unwrap_or(false);
+    }
+
     pub fn mac_pretty(&self) -> String {
         let m = &self.mac;
         if m.len() != 12 {
@@ -355,13 +377,12 @@ pub fn devices() -> Vec<BtDevice> {
     struct Acc {
         name: String,
         mac: String,
-        connected: bool,
         battery: Option<u8>,
         kind: Kind,
     }
 
     let mut groups: BTreeMap<String, Acc> = BTreeMap::new();
-    for (is_present, nodes) in [(true, &present), (false, &absent)] {
+    for nodes in [&present, &absent] {
         for node in nodes.iter() {
             let lower = node.instance_id.to_ascii_lowercase();
             if !(lower.starts_with("bthenum\\dev_") || lower.starts_with("bthle\\dev_")) {
@@ -400,9 +421,6 @@ pub fn devices() -> Vec<BtDevice> {
 
             match groups.get_mut(&key) {
                 Some(acc) => {
-                    if is_present {
-                        acc.connected = true;
-                    }
                     if acc.battery.is_none() {
                         acc.battery = battery;
                     }
@@ -419,7 +437,6 @@ pub fn devices() -> Vec<BtDevice> {
                         Acc {
                             name,
                             mac,
-                            connected: is_present,
                             battery,
                             kind,
                         },
@@ -435,7 +452,8 @@ pub fn devices() -> Vec<BtDevice> {
             id,
             name: acc.name,
             mac: acc.mac,
-            connected: acc.connected,
+            connected: false,
+            connection_known: false,
             battery: acc.battery,
             kind: acc.kind,
             source: acc.battery.map(|_| "driver".to_string()),
@@ -453,6 +471,20 @@ pub fn devices() -> Vec<BtDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_connection_is_not_reported_connected() {
+        let mut d = BtDevice { id: "1".into(), name: "Mouse".into(), mac: "aabbccddeeff".into(),
+            connected: false, connection_known: false, battery: None, kind: Kind::Input,
+            source: None, battery_age_s: None };
+        d.set_connection(Some(true));
+        assert!(d.connected && d.connection_known);
+        d.set_connection(None);
+        assert!(!d.connected && !d.connection_known);
+        let mut value = serde_json::to_value(&d).unwrap();
+        value.as_object_mut().unwrap().remove("connection_known");
+        assert!(!serde_json::from_value::<BtDevice>(value).unwrap().connection_known);
+    }
 
     #[test]
     fn extracts_mac() {

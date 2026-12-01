@@ -5,7 +5,8 @@
 //! que es lo que hace la app de Configuración de Windows. Cada lectura corre
 //! en su propio hilo con timeout, porque un aparato dormido puede colgar GATT.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,16 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
 };
 use windows::Devices::Bluetooth::BluetoothLEDevice;
 use windows::Storage::Streams::DataReader;
+
+// Un timeout deja de esperar, pero no cancela la operación WinRT. No iniciar
+// otra lectura para la misma MAC mientras la anterior siga en curso.
+static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+fn claim(mac: &str) -> bool {
+    IN_FLIGHT.get_or_init(Default::default).lock().map(|mut set| set.insert(mac.to_owned())).unwrap_or(false)
+}
+fn release(mac: &str) {
+    if let Ok(mut set) = IN_FLIGHT.get_or_init(Default::default).lock() { set.remove(mac); }
+}
 
 const TIMEOUT: Duration = Duration::from_millis(2500);
 const TTL_OK: Duration = Duration::from_secs(90);
@@ -105,14 +116,17 @@ fn read_blocking(mac: &str) -> Option<u8> {
 /// Lectura con timeout duro: si el aparato no responde, devolvemos `None`
 /// en vez de dejar la UI esperando.
 pub fn read_battery(mac: &str, timeout: Duration) -> Option<u8> {
+    if !claim(mac) { return None; }
     let (tx, rx) = mpsc::channel();
     let target = mac.to_string();
     std::thread::Builder::new()
         .name("farol-gatt".into())
         .spawn(move || {
-            let _ = tx.send(read_blocking(&target));
+            let result = read_blocking(&target);
+            release(&target);
+            let _ = tx.send(result);
         })
-        .ok()?;
+        .map_err(|_| release(mac)).ok()?;
     rx.recv_timeout(timeout).ok().flatten()
 }
 
@@ -139,6 +153,28 @@ impl BatteryCache {
         value
     }
 
+    /// Lee en paralelo sólo los valores cuyo plazo de caché venció. También
+    /// cachea fallos y timeouts para evitar reintentos continuos.
+    pub fn read_many(&mut self, macs: &[String], deadline: Duration) -> HashMap<String, (u8, u64)> {
+        let mut out = HashMap::new();
+        let mut pending = Vec::new();
+        for mac in macs {
+            match self.entries.get(mac) {
+                Some((at, value)) if at.elapsed() < if value.is_some() { TTL_OK } else { TTL_FAIL } => {
+                    if let Some(level) = value { out.insert(mac.clone(), (*level, at.elapsed().as_secs())); }
+                }
+                _ => pending.push(mac.clone()),
+            }
+        }
+        let now = Instant::now();
+        for mac in &pending { self.entries.insert(mac.clone(), (now, None)); }
+        for (mac, level) in read_batteries(&pending, deadline) {
+            self.entries.insert(mac.clone(), (Instant::now(), Some(level)));
+            out.insert(mac, (level, 0));
+        }
+        out
+    }
+
     pub fn forget(&mut self, mac: &str) {
         self.entries.remove(mac);
     }
@@ -153,14 +189,17 @@ pub fn read_batteries(macs: &[String], deadline: Duration) -> HashMap<String, u8
     }
     let (tx, rx) = mpsc::channel();
     for mac in macs {
+        if !claim(mac) { continue; }
         let tx = tx.clone();
         let target = mac.clone();
-        let _ = std::thread::Builder::new()
+        let cleanup = target.clone();
+        if std::thread::Builder::new()
             .name("farol-gatt".into())
             .spawn(move || {
                 let value = read_blocking(&target);
+                release(&target);
                 let _ = tx.send((target, value));
-            });
+            }).is_err() { release(&cleanup); }
     }
     drop(tx);
     let until = Instant::now() + deadline;
@@ -175,6 +214,17 @@ pub fn read_batteries(macs: &[String], deadline: Duration) -> HashMap<String, u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_cache_returns_fresh_value_and_preserves_failed_attempt() {
+        let mut cache = BatteryCache::default();
+        cache.entries.insert("known".into(), (Instant::now(), Some(73)));
+        cache.entries.insert("failed".into(), (Instant::now(), None));
+        let found = cache.read_many(&["known".into(), "failed".into()], Duration::ZERO);
+        assert_eq!(found.get("known").map(|v| v.0), Some(73));
+        assert!(!found.contains_key("failed"));
+        assert!(cache.entries.get("failed").unwrap().1.is_none());
+    }
 
     #[test]
     fn parses_mac_address() {

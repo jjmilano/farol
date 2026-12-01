@@ -4,6 +4,8 @@ Brillo y contraste de tus pantallas + estado de tus dispositivos Bluetooth, en u
 
 **Estado:** v0.1.0, funcionando en Windows 11 x64. Lo que hay acá está probado contra hardware real.
 
+**English version:** [README.en.md](README.en.md)
+
 ![Pantallas](docs/screenshot-pantallas.png)
 
 ![Bluetooth](docs/screenshot-bluetooth.png)
@@ -28,6 +30,13 @@ Brillo y contraste de tus pantallas + estado de tus dispositivos Bluetooth, en u
 - La UI dice de dónde salió cada dato: *leído ahora por GATT*, *según Windows*, *último dato hace 2 h*.
 - Cuando un dispositivo no publica batería por ninguna vía, dice **"sin dato"**. No inventa porcentajes.
 - Distingue audio, teclado/mouse, controles y teléfonos por nombre y clases del aparato.
+
+### Personalización y alertas
+
+- Marcá dispositivos Bluetooth o USB como favoritos con la estrella; aparecen primero. Podés ocultar los que no te interesan y recuperarlos con «Mostrar ocultos».
+- En «Alertas de batería» podés activar el aviso y elegir un umbral entre 5 y 50 %. Se envía un aviso por episodio y se vuelve a habilitar luego de una recarga. Los valores guardados o de origen incierto no generan avisos. Windows puede silenciar notificaciones.
+- Si Windows no confirma el estado Bluetooth, Farol indica «conexión sin confirmar». La lista USB es una selección de dispositivos extraíbles y puede omitir algunos equipos.
+- El sondeo automático es espaciado para reducir consumo; «Actualizar» solicita una consulta nueva.
 
 ### Bandeja
 
