@@ -6,7 +6,7 @@ It is written in Rust with egui/eframe, has no WebView, no account and no teleme
 
 ## Screenshots
 
-![Farol displays tab](docs/screenshot-displays.png)
+![Farol displays tab](docs/screenshot-pantallas.png)
 
 ![Farol Bluetooth devices tab](docs/screenshot-bluetooth.png)
 
